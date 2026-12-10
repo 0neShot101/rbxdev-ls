@@ -205,10 +205,36 @@ export interface Lexer {
   readonly tokens: () => Token[];
 }
 
+/** Line-start index for resolving lazy source offsets into 1-based line and column positions. */
+export interface SourceLineIndex {
+  readonly count: number;
+  readonly starts: Int32Array;
+  readonly positionAt: (offset: number) => TokenPosition;
+  readonly lineAt: (offset: number, moveCursor?: boolean) => number;
+  readonly prefixCountAt: (offset: number) => number;
+  readonly extendFrom: (fromOffset: number, extraStarts: ReadonlyArray<number>) => SourceLineIndex;
+}
+
 /** Significant tokens and comments of a source, with whitespace and newlines skipped rather than materialized. */
 export interface LexedSource {
   readonly tokens: Token[];
   readonly comments: Token[];
+}
+
+/** Flat Int32Array-backed token stream (kind, startOffset, endOffset triples) plus comments and line index. */
+export interface FlatTokenStream {
+  readonly source: string;
+  readonly tokens: Int32Array;
+  readonly tokenCount: number;
+  readonly lines: SourceLineIndex;
+  readonly comments: Comment[];
+  readonly hasDocComments: boolean;
+}
+
+/** Result of lexing trailing whitespace and non-directive comments after the last statement of a document. */
+export interface TrailingTriviaResult {
+  readonly comments: Comment[];
+  readonly lines: SourceLineIndex;
 }
 
 /** Syntax error reported by the parser with its source range. */
@@ -223,13 +249,18 @@ export interface ParseResult {
   readonly errors: ReadonlyArray<ParseError>;
 }
 
-/** Mutable parser cursor over the token stream plus collected comments, errors, and pending doc comment; `eof` is the terminating token returned once the cursor runs past the end. */
+/** Mutable parser cursor over the flat token stream plus collected comments, errors, and pending doc comment. */
 export interface ParserState {
-  readonly tokens: ReadonlyArray<Token>;
-  readonly eof: Token;
+  readonly source: string;
+  readonly tokens: Int32Array;
+  readonly lastIndex: number;
+  readonly lines: SourceLineIndex;
   readonly comments: Comment[];
+  readonly hasDocComments: boolean;
+  readonly initialFloor: number;
   readonly errors: ParseError[];
-  current: number;
+  cursor: number;
+  commentCursor: number;
   pendingDocComment: DocComment | undefined;
 }
 

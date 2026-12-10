@@ -6,6 +6,13 @@ export const TokenKindName: ReadonlyMap<TokenKindValue, string> = new Map(
   Object.entries(TokenKind).map(([name, value]) => [value, name] as const),
 );
 
+/** Maps numeric TokenKind codes directly to human-readable names by dense array index. */
+export const TokenKindNameByCode: ReadonlyArray<string> = (() => {
+  const names: string[] = [];
+  for (const [name, value] of Object.entries(TokenKind)) names[value] = name;
+  return names;
+})();
+
 /** Maps Luau keyword strings to their corresponding TokenKind values. */
 export const Keywords: ReadonlyMap<string, TokenKindValue> = new Map([
   ['and', TokenKind.And],
