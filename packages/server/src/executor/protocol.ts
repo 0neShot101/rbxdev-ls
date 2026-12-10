@@ -1,3 +1,5 @@
+import { isBoolean, isObject, isString } from '@utils/guards';
+
 import type {
   ChildrenResultMessage,
   ClientMessage,
@@ -35,10 +37,7 @@ import type {
  */
 export const frameText = (data: Buffer | string): string => (Buffer.isBuffer(data) ? data.toString('utf-8') : data);
 
-const isObject = (value: unknown): value is object => typeof value === 'object' && value !== null;
-const isString = (value: unknown): value is string => typeof value === 'string';
 const isNumber = (value: unknown): value is number => typeof value === 'number';
-const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean';
 const isArray = (value: unknown): value is ReadonlyArray<JsonValue> => Array.isArray(value);
 const isJsonValue = (value: unknown): value is JsonValue =>
   value === null || isString(value) || isNumber(value) || isBoolean(value) || isObject(value);
@@ -48,21 +47,8 @@ const isLogLevel = (value: unknown): value is LogMessage['level'] =>
 const isStatus = (value: unknown): value is ProxyStatusChangeMessage['status'] =>
   value === 'connected' || value === 'disconnected';
 
-const hasField = <Key extends string, Value>(
-  value: unknown,
-  key: Key,
-  guard: (field: unknown) => field is Value,
-): value is Record<Key, Value> => isObject(value) && guard(Object.getOwnPropertyDescriptor(value, key)?.value);
-
-const hasOptionalField = <Key extends string, Value>(
-  value: unknown,
-  key: Key,
-  guard: (field: unknown) => field is Value,
-): value is Partial<Record<Key, Value>> => {
-  if (isObject(value) === false) return false;
-  const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  return descriptor === undefined || descriptor.value === undefined || guard(descriptor.value);
-};
+const hasStringType = (value: unknown): value is { readonly type: string } =>
+  isObject(value) && 'type' in value && isString(value.type);
 
 const hasType = <Name extends string>(value: unknown, name: Name): value is { readonly 'type': Name } =>
   isObject(value) && 'type' in value && value.type === name;
@@ -72,47 +58,57 @@ const isResult = <Name extends string>(
   name: Name,
 ): value is { readonly 'type': Name; readonly id: string; readonly success: boolean; readonly error?: string } =>
   hasType(value, name) &&
-  hasField(value, 'id', isString) &&
-  hasField(value, 'success', isBoolean) &&
-  hasOptionalField(value, 'error', isString);
+  'id' in value &&
+  isString(value.id) &&
+  'success' in value &&
+  isBoolean(value.success) &&
+  ('error' in value === false || value.error === undefined || isString(value.error));
 
 /** Type guard for the initial connected handshake message; executors without a reported version omit it. */
 export const isConnectedMessage = (value: unknown): value is ConnectedMessage =>
   hasType(value, 'connected') &&
-  hasField(value, 'executorName', isString) &&
-  hasOptionalField(value, 'version', isString) &&
-  hasOptionalField(value, 'clientType', isClientType);
+  'executorName' in value &&
+  isString(value.executorName) &&
+  ('version' in value === false || value.version === undefined || isString(value.version)) &&
+  ('clientType' in value === false || value.clientType === undefined || isClientType(value.clientType));
 
 /** Type guard for an execute result message; its result may be any JSON value and its error is structured. */
 export const isExecuteResultMessage = (value: unknown): value is ExecuteResultMessage =>
   hasType(value, 'executeResult') &&
-  hasField(value, 'id', isString) &&
-  hasField(value, 'success', isBoolean) &&
-  hasOptionalField(value, 'result', isJsonValue) &&
-  hasOptionalField(value, 'error', isObject);
+  'id' in value &&
+  isString(value.id) &&
+  'success' in value &&
+  isBoolean(value.success) &&
+  ('result' in value === false || value.result === undefined || isJsonValue(value.result)) &&
+  ('error' in value === false || value.error === undefined || isObject(value.error));
 
 /** Type guard for a game tree snapshot message. */
 export const isGameTreeMessage = (value: unknown): value is GameTreeMessage =>
-  hasType(value, 'gameTree') && hasField(value, 'data', isArray);
+  hasType(value, 'gameTree') && 'data' in value && isArray(value.data);
 
 /** Type guard for a runtime error notification message. */
 export const isRuntimeErrorMessage = (value: unknown): value is RuntimeErrorMessage =>
-  hasType(value, 'runtimeError') && hasField(value, 'error', isObject);
+  hasType(value, 'runtimeError') && 'error' in value && isObject(value.error);
 
 /** Type guard for a console log message (print/warn/error). */
 export const isLogMessage = (value: unknown): value is LogMessage =>
   hasType(value, 'log') &&
-  hasField(value, 'level', isLogLevel) &&
-  hasField(value, 'message', isString) &&
-  hasOptionalField(value, 'stack', isString) &&
-  hasField(value, 'timestamp', isNumber);
+  'level' in value &&
+  isLogLevel(value.level) &&
+  'message' in value &&
+  isString(value.message) &&
+  ('stack' in value === false || value.stack === undefined || isString(value.stack)) &&
+  'timestamp' in value &&
+  isNumber(value.timestamp);
 
 /** Type guard for a properties result message. */
 export const isPropertiesResultMessage = (value: unknown): value is PropertiesResultMessage =>
-  isResult(value, 'propertiesResult') && hasOptionalField(value, 'properties', isArray);
+  isResult(value, 'propertiesResult') &&
+  ('properties' in value === false || value.properties === undefined || isArray(value.properties));
 /** Type guard for a module interface result message. */
 export const isModuleInterfaceMessage = (value: unknown): value is ModuleInterfaceMessage =>
-  isResult(value, 'moduleInterface') && hasOptionalField(value, 'interface', isObject);
+  isResult(value, 'moduleInterface') &&
+  ('interface' in value === false || value.interface === undefined || isObject(value.interface));
 /** Type guard for a set property result message. */
 export const isSetPropertyResultMessage = (value: unknown): value is SetPropertyResultMessage =>
   isResult(value, 'setPropertyResult');
@@ -127,26 +123,29 @@ export const isReparentInstanceResultMessage = (value: unknown): value is Repare
   isResult(value, 'reparentInstanceResult');
 /** Type guard for a children result message. */
 export const isChildrenResultMessage = (value: unknown): value is ChildrenResultMessage =>
-  isResult(value, 'childrenResult') && hasOptionalField(value, 'children', isArray);
+  isResult(value, 'childrenResult') &&
+  ('children' in value === false || value.children === undefined || isArray(value.children));
 /** Type guard for a script source result message. */
 export const isScriptSourceResultMessage = (value: unknown): value is ScriptSourceResultMessage =>
   isResult(value, 'scriptSourceResult') &&
-  hasOptionalField(value, 'source', isString) &&
-  hasOptionalField(value, 'scriptType', isString);
+  ('source' in value === false || value.source === undefined || isString(value.source)) &&
+  ('scriptType' in value === false || value.scriptType === undefined || isString(value.scriptType));
 /** Type guard for a create instance result message. */
 export const isCreateInstanceResultMessage = (value: unknown): value is CreateInstanceResultMessage =>
-  isResult(value, 'createInstanceResult') && hasOptionalField(value, 'instanceName', isString);
+  isResult(value, 'createInstanceResult') &&
+  ('instanceName' in value === false || value.instanceName === undefined || isString(value.instanceName));
 /** Type guard for a clone instance result message. */
 export const isCloneInstanceResultMessage = (value: unknown): value is CloneInstanceResultMessage =>
-  isResult(value, 'cloneInstanceResult') && hasOptionalField(value, 'cloneName', isString);
+  isResult(value, 'cloneInstanceResult') &&
+  ('cloneName' in value === false || value.cloneName === undefined || isString(value.cloneName));
 const isRemoteSpySource = (value: unknown): value is 'game' | 'executor' | 'both' =>
   value === 'game' || value === 'executor' || value === 'both';
 
 /** Type guard for a set remote spy enabled result message. */
 export const isSetRemoteSpyEnabledResultMessage = (value: unknown): value is SetRemoteSpyEnabledResultMessage =>
   isResult(value, 'setRemoteSpyEnabledResult') &&
-  hasOptionalField(value, 'enabled', isBoolean) &&
-  hasOptionalField(value, 'source', isRemoteSpySource);
+  ('enabled' in value === false || value.enabled === undefined || isBoolean(value.enabled)) &&
+  ('source' in value === false || value.source === undefined || isRemoteSpySource(value.source));
 /** Type guard for a set remote spy filter result message. */
 export const isSetRemoteSpyFilterResultMessage = (value: unknown): value is SetRemoteSpyFilterResultMessage =>
   isResult(value, 'setRemoteSpyFilterResult');
@@ -159,44 +158,69 @@ export const isSetScriptSourceResultMessage = (value: unknown): value is SetScri
 
 /** Type guard for a remote spy call capture message. */
 export const isRemoteSpyMessage = (value: unknown): value is RemoteSpyMessage =>
-  hasType(value, 'remoteSpy') && hasField(value, 'call', isObject);
+  hasType(value, 'remoteSpy') && 'call' in value && isObject(value.call);
 
-const clientMessageGuards: ReadonlyArray<(value: unknown) => value is ClientMessage> = [
-  isConnectedMessage,
-  isExecuteResultMessage,
-  isGameTreeMessage,
-  isRuntimeErrorMessage,
-  isLogMessage,
-  isPropertiesResultMessage,
-  isModuleInterfaceMessage,
-  isSetPropertyResultMessage,
-  isTeleportToResultMessage,
-  isDeleteInstanceResultMessage,
-  isReparentInstanceResultMessage,
-  isChildrenResultMessage,
-  isScriptSourceResultMessage,
-  isCreateInstanceResultMessage,
-  isCloneInstanceResultMessage,
-  isSetRemoteSpyEnabledResultMessage,
-  isSetRemoteSpyFilterResultMessage,
-  isSetRemoteSpyBlockListResultMessage,
-  isSetScriptSourceResultMessage,
-  isRemoteSpyMessage,
-];
+const isClientMessage = (value: unknown): value is ClientMessage => {
+  if (hasStringType(value) === false) return false;
 
-const isClientMessage = (value: unknown): value is ClientMessage => clientMessageGuards.some(guard => guard(value));
-
+  switch (value.type) {
+    case 'connected':
+      return isConnectedMessage(value);
+    case 'executeResult':
+      return isExecuteResultMessage(value);
+    case 'gameTree':
+      return isGameTreeMessage(value);
+    case 'runtimeError':
+      return isRuntimeErrorMessage(value);
+    case 'log':
+      return isLogMessage(value);
+    case 'propertiesResult':
+      return isPropertiesResultMessage(value);
+    case 'moduleInterface':
+      return isModuleInterfaceMessage(value);
+    case 'setPropertyResult':
+      return isSetPropertyResultMessage(value);
+    case 'teleportToResult':
+      return isTeleportToResultMessage(value);
+    case 'deleteInstanceResult':
+      return isDeleteInstanceResultMessage(value);
+    case 'reparentInstanceResult':
+      return isReparentInstanceResultMessage(value);
+    case 'childrenResult':
+      return isChildrenResultMessage(value);
+    case 'scriptSourceResult':
+      return isScriptSourceResultMessage(value);
+    case 'createInstanceResult':
+      return isCreateInstanceResultMessage(value);
+    case 'cloneInstanceResult':
+      return isCloneInstanceResultMessage(value);
+    case 'setRemoteSpyEnabledResult':
+      return isSetRemoteSpyEnabledResultMessage(value);
+    case 'setRemoteSpyFilterResult':
+      return isSetRemoteSpyFilterResultMessage(value);
+    case 'setRemoteSpyBlockListResult':
+      return isSetRemoteSpyBlockListResultMessage(value);
+    case 'setScriptSourceResult':
+      return isSetScriptSourceResultMessage(value);
+    case 'remoteSpy':
+      return isRemoteSpyMessage(value);
+    default:
+      return false;
+  }
+};
 const isProxyWelcome = (value: unknown): value is ProxyWelcomeMessage =>
   hasType(value, 'proxyWelcome') &&
-  hasField(value, 'isConnected', isBoolean) &&
-  hasOptionalField(value, 'executorName', isString) &&
-  hasOptionalField(value, 'clientType', isClientType);
+  'isConnected' in value &&
+  isBoolean(value.isConnected) &&
+  ('executorName' in value === false || value.executorName === undefined || isString(value.executorName)) &&
+  ('clientType' in value === false || value.clientType === undefined || isClientType(value.clientType));
 
 const isProxyStatusChange = (value: unknown): value is ProxyStatusChangeMessage =>
   hasType(value, 'proxyStatusChange') &&
-  hasField(value, 'status', isStatus) &&
-  hasOptionalField(value, 'executorName', isString) &&
-  hasOptionalField(value, 'clientType', isClientType);
+  'status' in value &&
+  isStatus(value.status) &&
+  ('executorName' in value === false || value.executorName === undefined || isString(value.executorName)) &&
+  ('clientType' in value === false || value.clientType === undefined || isClientType(value.clientType));
 
 const isProxyMessage = (value: unknown): value is ProxyMessage => isProxyWelcome(value) || isProxyStatusChange(value);
 
@@ -217,26 +241,40 @@ export const parseClientMessage = (data: string): ClientMessage | undefined => d
 /** Parses one frame sent by a primary bridge to its proxy; undefined for forwarded client traffic. */
 export const parseProxyMessage = (data: string): ProxyMessage | undefined => decode(data, isProxyMessage);
 
+/** Parses one WebSocket frame on a proxy connection into a proxy control message or forwarded client message. */
+export const parseProxyOrClientMessage = (data: string): ProxyMessage | ClientMessage | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(data);
+    if (hasStringType(parsed) === false) return undefined;
+    if (parsed.type === 'proxyWelcome') return isProxyWelcome(parsed) ? parsed : undefined;
+    if (parsed.type === 'proxyStatusChange') return isProxyStatusChange(parsed) ? parsed : undefined;
+    return isClientMessage(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /** Parses the first frame of a new connection; defined only when the peer is a proxy bridge. */
 export const parseProxyHandshake = (data: string): ProxyHandshakeMessage | undefined => decode(data, isProxyHandshake);
-
 const isRemoteSpyBlockType = (value: unknown): value is RemoteSpyBlockEntry['type'] =>
   value === 'path' || value === 'name';
 
 const isRemoteSpyBlockEntry = (value: unknown): value is RemoteSpyBlockEntry =>
-  hasField(value, 'type', isRemoteSpyBlockType) && hasField(value, 'value', isString);
+  isObject(value) && 'type' in value && isRemoteSpyBlockType(value.type) && 'value' in value && isString(value.value);
 
 const isRemoteSpyBlockList = (value: unknown): value is ReadonlyArray<RemoteSpyBlockEntry> =>
   Array.isArray(value) && value.every(isRemoteSpyBlockEntry);
 
 const isRemoteSpyPolicyMessage = (value: unknown): value is RemoteSpyPolicyMessage =>
-  hasField(value, 'id', isString) &&
+  isObject(value) &&
+  'id' in value &&
+  isString(value.id) &&
   ((hasType(value, 'setRemoteSpyEnabled') &&
-    hasField(value, 'enabled', isBoolean) &&
-    hasOptionalField(value, 'source', isRemoteSpySource)) ||
-    (hasType(value, 'setRemoteSpyFilter') && hasField(value, 'filter', isString)) ||
-    (hasType(value, 'setRemoteSpyBlockList') && hasField(value, 'blocks', isRemoteSpyBlockList)));
-
+    'enabled' in value &&
+    isBoolean(value.enabled) &&
+    ('source' in value === false || value.source === undefined || isRemoteSpySource(value.source))) ||
+    (hasType(value, 'setRemoteSpyFilter') && 'filter' in value && isString(value.filter)) ||
+    (hasType(value, 'setRemoteSpyBlockList') && 'blocks' in value && isRemoteSpyBlockList(value.blocks)));
 /** Parses a frame a proxy forwards to the executor; defined only for Remote Spy policy requests. */
 export const parseRemoteSpyPolicyMessage = (data: string): RemoteSpyPolicyMessage | undefined =>
   decode(data, isRemoteSpyPolicyMessage);

@@ -1,25 +1,11 @@
 import { typeToString } from '@analyzer/values';
 import { walk } from '@parser/visitor';
+import { getWordRangeAtPosition } from '@utils/position';
 
 import type { Chunk, Statement } from '@typings/ast';
 import type { TypeDeclarationLocation } from '@typings/handlers';
 import type { DocumentManager } from '@typings/lsp';
-import type { Connection, Location, Position, TypeDefinitionParams } from 'vscode-languageserver';
-
-const getWordAtPosition = (content: string, position: Position): string | undefined => {
-  const lines = content.split('\n');
-  const line = lines[position.line];
-  if (line === undefined) return undefined;
-
-  let start = position.character;
-  let end = position.character;
-
-  while (start > 0 && /\w/.test(line[start - 1] ?? '')) start--;
-  while (end < line.length && /\w/.test(line[end] ?? '')) end++;
-
-  if (start === end) return undefined;
-  return line.slice(start, end);
-};
+import type { Connection, Location, TypeDefinitionParams } from 'vscode-languageserver';
 
 /**
  * Collects all type alias declarations in the AST.
@@ -100,7 +86,7 @@ export const setupTypeDefinitionHandler = (connection: Connection, documentManag
     const document = documentManager.getDocument(params.textDocument.uri);
     if (document === undefined || document.ast === undefined) return null;
 
-    const word = getWordAtPosition(document.content, params.position);
+    const word = getWordRangeAtPosition(document.content, params.position.line, params.position.character)?.word;
     if (word === undefined) return null;
 
     const typeDeclarations = collectTypeDeclarations(document.ast);

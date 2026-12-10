@@ -294,6 +294,15 @@ describe('Folding Range Edge Cases', () => {
     const ranges = collectFoldingRanges(chunk);
     expect(ranges.length).toBeGreaterThanOrEqual(1);
   });
+
+  test('multi-line function and table arguments inside CallExpression produce folding ranges', () => {
+    const chunk = parseCode('pcall(function()\n  return 1\nend)\nfoo({\n  a = 1,\n})');
+    const ranges = collectFoldingRanges(chunk);
+    expect(ranges).toEqual([
+      { 'startLine': 0, 'endLine': 2 },
+      { 'startLine': 3, 'endLine': 5 },
+    ]);
+  });
 });
 
 describe('Document Highlight Edge Cases', () => {

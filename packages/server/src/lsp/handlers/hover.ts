@@ -5,6 +5,7 @@ import { lookupGlobalDoc, lookupLibraryDoc, lookupMemberDoc, renderDocsEntry } f
 import { getVisibleLocals } from '@lsp/handlers/lexical';
 import { formatDocCommentForDisplay } from '@parser/docComment';
 import { createClassType, typeToString } from '@analyzer/values';
+import { getLineAt, getWordRangeAtPosition } from '@utils/position';
 
 import type { ExecutorBridge } from '@typings/bridge';
 import type { DocComment } from '@typings/parser';
@@ -206,21 +207,8 @@ const appendDocs = (markdown: string, rendered: string | undefined): string =>
  * @param character - The zero-based character offset.
  * @returns The word at the position, or undefined if none found.
  */
-export const getWordAtPosition = (content: string, line: number, character: number): string | undefined => {
-  const lines = content.split('\n');
-  const lineContent = lines[line];
-  if (lineContent === undefined) return undefined;
-
-  let start = character;
-  let end = character;
-
-  while (start > 0 && /\w/.test(lineContent[start - 1] ?? '')) start--;
-  while (end < lineContent.length && /\w/.test(lineContent[end] ?? '')) end++;
-
-  if (start === end) return undefined;
-
-  return lineContent.slice(start, end);
-};
+export const getWordAtPosition = (content: string, line: number, character: number): string | undefined =>
+  getWordRangeAtPosition(content, line, character)?.word;
 
 /**
  * Extracts a member access expression (e.g. "object.member") at a given position.
@@ -233,8 +221,7 @@ export const getMemberAccessAtPosition = (
   line: number,
   character: number,
 ): MemberAccessInfo | undefined => {
-  const lines = content.split('\n');
-  const lineContent = lines[line];
+  const lineContent = getLineAt(content, line);
   if (lineContent === undefined) return undefined;
 
   let start = character;
@@ -309,8 +296,7 @@ const lookupClassMember = (
 };
 
 const extractGamePath = (content: string, line: number, character: number): ReadonlyArray<string> | undefined => {
-  const lines = content.split('\n');
-  const lineContent = lines[line];
+  const lineContent = getLineAt(content, line);
   if (lineContent === undefined) return undefined;
 
   let end = character;
@@ -485,8 +471,7 @@ export const setupHoverHandler = (
     if (word === undefined) return null;
 
     if (word === 'type') {
-      const lines = document.content.split('\n');
-      const lineContent = lines[params.position.line];
+      const lineContent = getLineAt(document.content, params.position.line);
       if (lineContent !== undefined && /^\s*type\s+\w/.test(lineContent)) return null;
     }
 

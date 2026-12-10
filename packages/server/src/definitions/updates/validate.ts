@@ -1,5 +1,4 @@
 import { isBoolean, isObject, isString, isStringArray } from '@utils/guards';
-import { once } from '@utils/once';
 
 import type {
   RobloxApiDump,
@@ -7,6 +6,7 @@ import type {
   RobloxEnum,
   RobloxMember,
   RobloxParameter,
+  RobloxTag,
   RobloxValueType,
   SuncApiDefinition,
   SuncFunction,
@@ -49,8 +49,11 @@ const hasOptional = <Value>(
 
 const isArrayOf =
   <Value>(guard: (item: unknown) => item is Value) =>
-  (value: unknown): value is ReadonlyArray<Value> =>
-    Array.isArray(value) && value.every(guard);
+  (value: unknown): value is ReadonlyArray<Value> => {
+    if (Array.isArray(value) === false) return false;
+    for (let i = 0; i < value.length; i++) if (guard(value[i]) === false) return false;
+    return true;
+  };
 
 const isRecordOf =
   <Value>(guard: (item: unknown) => item is Value) =>
@@ -118,10 +121,14 @@ const isMember = (value: unknown): value is WireMember => {
 const isMembers = isArrayOf(isMember);
 
 const isClass = (value: unknown): value is WireClass =>
-  has(value, 'Name', isString) &&
-  has(value, 'Superclass', isString) &&
-  has(value, 'Members', isMembers) &&
-  hasOptional(value, 'Tags', isTags);
+  isObject(value) &&
+  'Name' in value &&
+  isString(value.Name) &&
+  'Superclass' in value &&
+  isString(value.Superclass) &&
+  'Members' in value &&
+  isMembers(value.Members) &&
+  ('Tags' in value === false || value.Tags === undefined || isTags(value.Tags));
 
 const isEnumItem = (value: unknown): value is RobloxEnum['Items'][number] =>
   isObject(value) && 'Name' in value && isString(value.Name) && 'Value' in value && isNumber(value.Value);
@@ -129,31 +136,19 @@ const isEnumItem = (value: unknown): value is RobloxEnum['Items'][number] =>
 const isEnumItems = isArrayOf(isEnumItem);
 
 const isEnum = (value: unknown): value is RobloxEnum =>
-  has(value, 'Name', isString) && has(value, 'Items', isEnumItems);
+  isObject(value) && 'Name' in value && isString(value.Name) && 'Items' in value && isEnumItems(value.Items);
 
-const hasUniqueNames = (items: ReadonlyArray<{ readonly Name: string }>): boolean =>
-  new Set(items.map(item => item.Name)).size === items.length;
-
-const hasAcyclicInheritance = (classes: ReadonlyArray<ClassSummary>): boolean => {
-  const superclasses = new Map(classes.map(item => [item.Name, item.Superclass]));
-  return classes.every(item => {
-    const visited = new Set<string>();
-    for (
-      let name: string | undefined = item.Name;
-      name !== undefined && name !== ROOT_SUPERCLASS;
-      name = superclasses.get(name)
-    ) {
-      if (visited.has(name)) return false;
-      visited.add(name);
-    }
-    return true;
-  });
-};
+const isClassList = isArrayOf(isClass);
+const isEnumList = isArrayOf(isEnum);
 
 const isWireApiDump = (value: unknown): value is WireApiDump =>
-  has(value, 'Version', (version: unknown): version is 1 => version === 1) &&
-  has(value, 'Classes', isArrayOf(isClass)) &&
-  has(value, 'Enums', isArrayOf(isEnum));
+  isObject(value) &&
+  'Version' in value &&
+  value.Version === 1 &&
+  'Classes' in value &&
+  isClassList(value.Classes) &&
+  'Enums' in value &&
+  isEnumList(value.Enums);
 
 const isSingleReturn = (member: WireMember): member is RobloxMember =>
   member.MemberType === 'Property' || member.MemberType === 'Event' || Array.isArray(member.ReturnType) === false;
@@ -173,9 +168,49 @@ const normalizeClass = (item: WireClass): RobloxClass => {
 
 const isCoherent = (classes: ReadonlyArray<ClassSummary>, enums: ReadonlyArray<RobloxEnum>): boolean => {
   if (classes.length === 0 || enums.length === 0) return false;
-  if (hasUniqueNames(classes) === false || hasUniqueNames(enums) === false) return false;
-  const names = new Set(classes.map(item => item.Name));
-  return REQUIRED_CLASSES.every(name => names.has(name)) && hasAcyclicInheritance(classes);
+
+  const classIndex = new Map<string, number>();
+  for (let i = 0; i < classes.length; i++) {
+    const item = classes[i];
+    if (item === undefined || classIndex.has(item.Name)) return false;
+    classIndex.set(item.Name, i);
+  }
+
+  for (const required of REQUIRED_CLASSES) if (classIndex.has(required) === false) return false;
+
+  const enumNames = new Set<string>();
+  for (let i = 0; i < enums.length; i++) {
+    const item = enums[i];
+    if (item === undefined || enumNames.has(item.Name)) return false;
+    enumNames.add(item.Name);
+  }
+
+  const marks = new Uint8Array(classes.length);
+  const chain: number[] = [];
+
+  for (let i = 0; i < classes.length; i++) {
+    if (marks[i] === 2) continue;
+    let currentIndex: number | undefined = i;
+    chain.length = 0;
+
+    while (currentIndex !== undefined) {
+      const mark = marks[currentIndex];
+      if (mark === 1) return false;
+      if (mark === 2) break;
+      marks[currentIndex] = 1;
+      chain.push(currentIndex);
+      const superclassName: string | undefined = classes[currentIndex]?.Superclass;
+      currentIndex =
+        superclassName === undefined || superclassName === ROOT_SUPERCLASS ? undefined : classIndex.get(superclassName);
+    }
+
+    for (let j = 0; j < chain.length; j++) {
+      const visited = chain[j];
+      if (visited !== undefined) marks[visited] = 2;
+    }
+  }
+
+  return true;
 };
 
 /**
@@ -233,18 +268,57 @@ export const encodeApiDump = (dump: RobloxApiDump): Buffer => {
   return Buffer.from(`${header.slice(0, -1)}${CLASSES_OPEN}\n${classes.join(',\n')}${CLASSES_CLOSE}`);
 };
 
-const isClassSummary = (value: unknown): value is ClassSummary =>
-  has(value, 'Name', isString) && has(value, 'Superclass', isString) && hasOptional(value, 'Tags', isTags);
+const isApiHeader = (value: unknown): value is ApiHeader => {
+  if (isObject(value) === false || 'Version' in value === false || value.Version !== 1) return false;
+  if ('Index' in value === false || Array.isArray(value.Index) === false) return false;
+  if ('Enums' in value === false || Array.isArray(value.Enums) === false) return false;
 
-const isApiHeader = (value: unknown): value is ApiHeader =>
-  has(value, 'Version', (version: unknown): version is 1 => version === 1) &&
-  has(value, 'Index', isArrayOf(isClassSummary)) &&
-  has(value, 'Enums', isArrayOf(isEnum));
+  const indexList: ReadonlyArray<unknown> = value.Index;
+  for (let i = 0; i < indexList.length; i++) {
+    const item = indexList[i];
+    if (
+      isObject(item) === false ||
+      'Name' in item === false ||
+      typeof item.Name !== 'string' ||
+      'Superclass' in item === false ||
+      typeof item.Superclass !== 'string'
+    )
+      return false;
+    if ('Tags' in item && item.Tags !== undefined) {
+      if (Array.isArray(item.Tags) === false) return false;
+      const tags: ReadonlyArray<unknown> = item.Tags;
+      for (let j = 0; j < tags.length; j++)
+        if (typeof tags[j] !== 'string' && isStringRecord(tags[j]) === false) return false;
+    }
+  }
 
-const lineStarts = (bytes: Buffer, from: number, to: number): ReadonlyArray<number> => {
-  const starts: number[] = [];
-  for (let start = from; start > 0 && start < to; start = bytes.indexOf(LINE_FEED, start) + 1) starts.push(start);
-  return starts;
+  const enumList: ReadonlyArray<unknown> = value.Enums;
+  for (let i = 0; i < enumList.length; i++) {
+    const item = enumList[i];
+    if (
+      isObject(item) === false ||
+      'Name' in item === false ||
+      typeof item.Name !== 'string' ||
+      'Items' in item === false ||
+      Array.isArray(item.Items) === false
+    )
+      return false;
+    const enumItems: ReadonlyArray<unknown> = item.Items;
+    for (let j = 0; j < enumItems.length; j++) {
+      const entry = enumItems[j];
+      if (
+        isObject(entry) === false ||
+        'Name' in entry === false ||
+        typeof entry.Name !== 'string' ||
+        'Value' in entry === false ||
+        typeof entry.Value !== 'number' ||
+        Number.isFinite(entry.Value) === false
+      )
+        return false;
+    }
+  }
+
+  return true;
 };
 
 const readMembers = (bytes: Buffer, start: number, lineEnd: number, name: string): ReadonlyArray<RobloxMember> => {
@@ -252,6 +326,43 @@ const readMembers = (bytes: Buffer, start: number, lineEnd: number, name: string
   const decoded = decodeJson(bytes.toString('utf-8', start, end), isClass);
   return decoded === undefined || decoded.Name !== name ? [] : decoded.Members.map(normalizeMember);
 };
+
+const EMPTY_TAGS: ReadonlyArray<RobloxTag> = [];
+
+class LazyApiClass implements RobloxClass {
+  readonly Name: string;
+  readonly Superclass: string;
+  readonly Tags: ReadonlyArray<RobloxTag>;
+  private bytes: Buffer | undefined;
+  private readonly start: number;
+  private readonly lineEnd: number;
+  private cached: ReadonlyArray<RobloxMember> | undefined;
+
+  constructor(
+    name: string,
+    superclass: string,
+    tags: ReadonlyArray<RobloxTag>,
+    bytes: Buffer,
+    start: number,
+    lineEnd: number,
+  ) {
+    this.Name = name;
+    this.Superclass = superclass;
+    this.Tags = tags;
+    this.bytes = bytes;
+    this.start = start;
+    this.lineEnd = lineEnd;
+  }
+
+  get Members(): ReadonlyArray<RobloxMember> {
+    if (this.cached === undefined) {
+      const bytes = this.bytes;
+      this.bytes = undefined;
+      this.cached = bytes !== undefined ? readMembers(bytes, this.start, this.lineEnd, this.Name) : [];
+    }
+    return this.cached;
+  }
+}
 
 /**
  * Opens a `class-lines` API file without parsing its classes. The header is validated immediately (unique names,
@@ -269,22 +380,18 @@ export const openApiDump = (bytes: Buffer): RobloxApiDump | undefined => {
     return undefined;
   const header = decodeJson(`${headerText}]}`, isApiHeader);
   if (header === undefined || isCoherent(header.Index, header.Enums) === false) return undefined;
-  const starts = lineStarts(bytes, headerEnd + 1, closeStart);
-  if (starts.length !== header.Index.length) return undefined;
+  const classes: RobloxClass[] = [];
+  let start = headerEnd + 1;
+  for (let i = 0; i < header.Index.length; i++) {
+    const summary = header.Index[i];
+    if (summary === undefined || start <= 0 || start >= closeStart) return undefined;
+    const nextLf = bytes.indexOf(LINE_FEED, start);
+    const lineEnd = nextLf > 0 && nextLf < closeStart ? nextLf : closeStart;
+    classes.push(new LazyApiClass(summary.Name, summary.Superclass, summary.Tags ?? EMPTY_TAGS, bytes, start, lineEnd));
+    start = nextLf > 0 && nextLf < closeStart ? nextLf + 1 : closeStart;
+  }
+  if (start !== closeStart) return undefined;
 
-  const classes = header.Index.map((summary, index): RobloxClass => {
-    const start = starts[index] ?? closeStart;
-    const lineEnd = (starts[index + 1] ?? closeStart + 1) - 1;
-    const members = once(() => readMembers(bytes, start, lineEnd, summary.Name));
-    return {
-      'Name': summary.Name,
-      'Superclass': summary.Superclass,
-      'Tags': summary.Tags ?? [],
-      get 'Members'() {
-        return members();
-      },
-    };
-  });
   return { 'Version': header.Version, 'Classes': classes, 'Enums': header.Enums };
 };
 
@@ -320,20 +427,39 @@ const isDocsDatabase = (value: unknown): value is DocsDatabase =>
 export const decodeDocs = (text: string): DocsDatabase | undefined => decodeJson(text, isDocsDatabase);
 
 const isSuncParameter = (value: unknown): value is SuncFunction['params'][number] =>
-  has(value, 'name', isString) && has(value, 'type', isString) && hasOptional(value, 'optional', isBoolean);
+  isObject(value) &&
+  'name' in value &&
+  isString(value.name) &&
+  'type' in value &&
+  isString(value.type) &&
+  ('optional' in value === false || value.optional === undefined || isBoolean(value.optional));
+
+const isSuncParamList = isArrayOf(isSuncParameter);
 
 const isSuncFunction = (value: unknown): value is SuncFunction =>
-  has(value, 'name', isString) &&
-  has(value, 'params', isArrayOf(isSuncParameter)) &&
-  has(value, 'returnType', isString) &&
-  hasOptional(value, 'description', isString) &&
-  hasOptional(value, 'example', isString);
+  isObject(value) &&
+  'name' in value &&
+  isString(value.name) &&
+  'params' in value &&
+  isSuncParamList(value.params) &&
+  'returnType' in value &&
+  isString(value.returnType) &&
+  ('description' in value === false || value.description === undefined || isString(value.description)) &&
+  ('example' in value === false || value.example === undefined || isString(value.example));
+
+const isSuncFuncList = isArrayOf(isSuncFunction);
 
 const isSuncNamespace = (value: unknown): value is SuncApiDefinition['namespaces'][number] =>
-  has(value, 'name', isString) && has(value, 'functions', isArrayOf(isSuncFunction));
+  isObject(value) && 'name' in value && isString(value.name) && 'functions' in value && isSuncFuncList(value.functions);
+
+const isSuncNamespaceList = isArrayOf(isSuncNamespace);
 
 const isSuncApi = (value: unknown): value is SuncApiDefinition =>
-  has(value, 'functions', isArrayOf(isSuncFunction)) && has(value, 'namespaces', isArrayOf(isSuncNamespace));
+  isObject(value) &&
+  'functions' in value &&
+  isSuncFuncList(value.functions) &&
+  'namespaces' in value &&
+  isSuncNamespaceList(value.namespaces);
 
 /**
  * Decodes a custom Sunc API definition.

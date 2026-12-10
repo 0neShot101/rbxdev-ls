@@ -12,10 +12,10 @@ import type { CompletionItem, Position } from 'vscode-languageserver';
 export const getGlobalCompletions = (documentManager: DocumentManager, prefix: string): CompletionItem[] => {
   const items: CompletionItem[] = [];
   const env = documentManager.globalEnv.env;
+  const lowerPrefix = prefix.toLowerCase();
 
   for (const [name, symbol] of env.globalScope.symbols) {
-    if (prefix !== '' && name.toLowerCase().startsWith(prefix.toLowerCase()) === false) continue;
-
+    if (lowerPrefix !== '' && name.toLowerCase().startsWith(lowerPrefix) === false) continue;
     const item: CompletionItem = {
       'label': name,
       'kind': typeToCompletionKind(symbol.type),
@@ -181,10 +181,10 @@ const LUAU_SNIPPETS: ReadonlyArray<{
 /** Suggests Luau statement snippets. */
 export const getSnippetCompletions = (prefix: string): CompletionItem[] => {
   const items: CompletionItem[] = [];
+  const lowerPrefix = prefix.toLowerCase();
 
   for (const snippet of LUAU_SNIPPETS) {
-    if (prefix !== '' && snippet.label.toLowerCase().startsWith(prefix.toLowerCase()) === false) continue;
-
+    if (lowerPrefix !== '' && snippet.label.toLowerCase().startsWith(lowerPrefix) === false) continue;
     items.push({
       'label': snippet.label,
       'kind': CompletionItemKind.Snippet,
@@ -215,6 +215,7 @@ export const getLocalSymbolCompletions = (
   const environment = document.typeCheckResult.environment;
   const hasLexical = environment.localBindings !== undefined;
   const visible = new Map<string, LuauType>();
+  const lowerPrefix = prefix.toLowerCase();
 
   if (hasLexical) for (const [name, symbol] of getVisibleLocals(document, position)) visible.set(name, symbol.type);
 
@@ -227,8 +228,7 @@ export const getLocalSymbolCompletions = (
       environment.globalScope.symbols.get(name)?.kind === 'Global'
     )
       continue;
-    if (prefix !== '' && name.toLowerCase().startsWith(prefix.toLowerCase()) === false) continue;
-
+    if (lowerPrefix !== '' && name.toLowerCase().startsWith(lowerPrefix) === false) continue;
     const resolved = resolveTypeReference(symbolType, documentManager);
     const item: CompletionItem = {
       'label': name,
@@ -257,14 +257,13 @@ export const getTypeAnnotationCompletions = (
   const typeAnnotMatch = beforeCursor.match(/\w\s*:\s+(\w*)$/) ?? beforeCursor.match(/\)\s*:\s*(\w*)$/);
   if (typeAnnotMatch === null) return undefined;
 
-  const prefix = typeAnnotMatch[1] ?? '';
+  const lowerPrefix = (typeAnnotMatch[1] ?? '').toLowerCase();
   const items: CompletionItem[] = [];
   const addedNames = new Set<string>();
 
   const addType = (name: string, detail: string, sortPrefix: string): void => {
     if (addedNames.has(name)) return;
-    if (prefix !== '' && name.toLowerCase().startsWith(prefix.toLowerCase()) === false) return;
-    addedNames.add(name);
+    if (lowerPrefix !== '' && name.toLowerCase().startsWith(lowerPrefix) === false) return;
     items.push({
       'label': name,
       'kind': CompletionItemKind.TypeParameter,

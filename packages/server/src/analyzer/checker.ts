@@ -1,20 +1,12 @@
-import { getCommonChildType } from '@definitions/commonChildren';
+import { COMMON_CHILDREN } from '@definitions/commonChildren';
 import { buildGlobalEnvironment } from '@definitions/globals';
-import {
-  createTypeEnvironment,
-  defineSymbol,
-  defineTypeAlias,
-  enterScope,
-  exitScope,
-  isInLoopScope,
-  lookupSymbol,
-  lookupTypeAlias,
-} from '@analyzer/environment';
-import { isLineIgnored, parseIgnoreDirectives } from '@analyzer/ignoreDirectives';
+import { EMPTY_IGNORE_STATE, isLineIgnored, parseIgnoreDirectives } from '@analyzer/ignoreDirectives';
+import { createOverlayMap } from '@analyzer/overlayMap';
 import { commonType, isAssignable, isSubtype } from '@analyzer/subtyping';
 import {
   AnyType,
   BooleanType,
+  EMPTY_PROPERTIES,
   FalseLiteral,
   NeverType,
   NilType,
@@ -32,6 +24,15 @@ import {
   resolveType,
   typeToString,
 } from '@analyzer/values';
+import {
+  chunkLineCount,
+  emptyRangeAtEnd,
+  rangeEndLine,
+  rangeEndPosition,
+  rangeStartLine,
+  rangeStartPosition,
+  spanRanges,
+} from '@parser/range';
 import type {
   Assignment,
   BinaryExpression,
@@ -60,7 +61,7 @@ import type {
   UnaryExpression,
   WhileStatement,
 } from '@typings/ast';
-import type { DocComment } from '@typings/parser';
+import type { DocComment, TokenPosition } from '@typings/parser';
 import type {
   ClassMethod,
   ClassProperty,
@@ -73,16 +74,18 @@ import type {
   TypeParameterDef,
 } from '@typings/types';
 import type {
+  CheckerJournalRecorder,
+  CheckerOptions,
+  CheckerState,
   DiagnosticTag,
   RequiredModule,
-  TypeDiagnostic,
   TypeCheckResult,
+  TypeDiagnostic,
   TypeNarrowing,
-  CheckerState,
-  CheckerOptions,
 } from '@typings/checker';
 import type { GlobalEnvironment } from '@typings/definitions';
-import type { Scope, Symbol } from '@typings/environment';
+import type { Scope, ScopeKind, Symbol, SymbolKind, TypeEnvironment } from '@typings/environment';
+import type { SubtypeContext, TypeCheckMode } from '@typings/subtyping';
 
 let standaloneGlobals: GlobalEnvironment | undefined;
 
@@ -90,25 +93,214 @@ const getStandaloneGlobals = (): GlobalEnvironment => {
   standaloneGlobals ??= buildGlobalEnvironment({ 'roblox': undefined, 'sunc': undefined });
   return standaloneGlobals;
 };
+const covariantStrict: SubtypeContext = { 'mode': 'strict', 'variance': 'covariant' };
+const covariantNonstrict: SubtypeContext = { 'mode': 'nonstrict', 'variance': 'covariant' };
+const covariantNocheck: SubtypeContext = { 'mode': 'nocheck', 'variance': 'covariant' };
+
+const getCovariantContext = (mode: TypeCheckMode): SubtypeContext => {
+  if (mode === 'strict') return covariantStrict;
+  return mode === 'nonstrict' ? covariantNonstrict : covariantNocheck;
+};
+
+const COMPOUND_NUMERIC_OPS = {
+  '+=': true,
+  '-=': true,
+  '*=': true,
+  '/=': true,
+  '//=': true,
+  '%=': true,
+  '^=': true,
+} satisfies Record<string, true>;
+
+const EMPTY_SCOPE_SYMBOLS = new Map<string, Symbol>();
+const EMPTY_SCOPE_TYPES = new Map<string, LuauType>();
+const STRING_OR_NUMBER_TYPE = createUnionType([StringType, NumberType]);
+let checkerScopeId = 1;
+
+const pushScope = (state: CheckerState, kind: ScopeKind = 'Block', range?: NodeRange): Scope => {
+  const scope: Scope = {
+    'id': checkerScopeId++,
+    'parent': state.env.currentScope,
+    'symbols': EMPTY_SCOPE_SYMBOLS,
+    'types': EMPTY_SCOPE_TYPES,
+    kind,
+    range,
+  };
+  state.env.currentScope = scope;
+  state.scopeMarks.push(state.symbolTrailSlots.length);
+  state.typeMarks.push(state.typeTrailNames.length);
+  if (kind === 'Function') {
+    state.loopDepthStack.push(state.loopDepth);
+    state.loopDepth = 0;
+  } else if (kind === 'Loop') state.loopDepth++;
+  return scope;
+};
+
+const popScope = (state: CheckerState): Scope => {
+  const oldScope = state.env.currentScope;
+  if (oldScope.parent === undefined) throw new Error('Cannot exit global scope');
+  state.env.currentScope = oldScope.parent;
+
+  if (state.narrowedScopeCount > 0 && state.narrowings?.delete(oldScope) === true) state.narrowedScopeCount--;
+
+  const mark = state.scopeMarks.pop() ?? 0;
+  const { symbolTrailSlots, symbolTrailPrevSym, symbolTrailPrevScope } = state;
+  while (symbolTrailSlots.length > mark) {
+    const slot = symbolTrailSlots.pop();
+    const prevSym = symbolTrailPrevSym.pop();
+    const prevScope = symbolTrailPrevScope.pop();
+    if (slot === undefined) continue;
+    slot.symbol = prevSym;
+    slot.scope = prevScope;
+  }
+
+  const typeMark = state.typeMarks.pop() ?? 0;
+  const { activeTypes, typeTrailNames, typeTrailPrev } = state;
+  if (activeTypes !== undefined)
+    while (typeTrailNames.length > typeMark) {
+      const name = typeTrailNames.pop();
+      const prevType = typeTrailPrev.pop();
+      if (name === undefined) continue;
+      if (prevType === undefined) activeTypes.delete(name);
+      else activeTypes.set(name, prevType);
+    }
+
+  if (oldScope.kind === 'Function') state.loopDepth = state.loopDepthStack.pop() ?? 0;
+  else if (oldScope.kind === 'Loop') state.loopDepth--;
+
+  return oldScope;
+};
+
+const defineStateSymbol = (
+  state: CheckerState,
+  name: string,
+  type: LuauType,
+  kind: SymbolKind,
+  mutable = true,
+  docComment?: DocComment,
+  declaration?: NodeRange,
+  visibleFrom?: TokenPosition,
+  bindingScope?: Scope,
+): Symbol => {
+  const symbol: Symbol = {
+    name,
+    type,
+    kind,
+    mutable,
+    'declarationLocation': undefined,
+    docComment,
+  };
+  const scope = state.env.currentScope;
+  const isGlobalScope = scope === state.env.globalScope;
+  let slot = state.activeSlots.get(name);
+  if (slot === undefined) {
+    slot = { symbol, scope };
+    state.activeSlots.set(name, slot);
+    if (isGlobalScope) {
+      scope.symbols.set(name, symbol);
+      if (state.journal !== undefined) {
+        state.journal.globalSymNames.push(name);
+        state.journal.globalSymValues.push(symbol);
+      }
+    } else {
+      state.symbolTrailSlots.push(slot);
+      state.symbolTrailPrevSym.push(undefined);
+      state.symbolTrailPrevScope.push(undefined);
+    }
+  } else {
+    if (isGlobalScope) {
+      scope.symbols.set(name, symbol);
+      if (state.journal !== undefined) {
+        state.journal.globalSymNames.push(name);
+        state.journal.globalSymValues.push(symbol);
+      }
+    } else if (slot.scope !== scope) {
+      state.symbolTrailSlots.push(slot);
+      state.symbolTrailPrevSym.push(slot.symbol);
+      state.symbolTrailPrevScope.push(slot.scope);
+    }
+    slot.symbol = symbol;
+    slot.scope = scope;
+  }
+
+  if (declaration !== undefined && visibleFrom !== undefined && state.env.localBindings !== undefined)
+    state.env.localBindings.push({
+      declaration,
+      visibleFrom,
+      symbol,
+      'scope': bindingScope ?? scope,
+    });
+
+  return symbol;
+};
+
+const lookupStateSymbol = (state: CheckerState, name: string): Symbol | undefined =>
+  state.activeSlots.get(name)?.symbol ?? state.baseGlobalSymbols.get(name);
+
+const defineStateTypeAlias = (state: CheckerState, name: string, type: LuauType): void => {
+  const scope = state.env.currentScope;
+  const activeTypes = (state.activeTypes ??= new Map());
+  if (scope === state.env.globalScope) {
+    scope.types.set(name, type);
+    activeTypes.set(name, type);
+    if (state.journal !== undefined) {
+      state.journal.globalTypeNames.push(name);
+      state.journal.globalTypeValues.push(type);
+    }
+  } else {
+    state.typeTrailNames.push(name);
+    state.typeTrailPrev.push(activeTypes.get(name));
+    activeTypes.set(name, type);
+  }
+};
+
+const lookupStateTypeAlias = (state: CheckerState, name: string): LuauType | undefined =>
+  state.activeTypes?.get(name) ?? state.baseGlobalTypes.get(name);
 
 const createCheckerState = (options: CheckerOptions = {}): CheckerState => {
   const mode = options.mode ?? 'strict';
   const globals = options.globals ?? getStandaloneGlobals();
-  const env = createTypeEnvironment(mode);
-  for (const [name, symbol] of globals.env.globalScope.symbols) env.globalScope.symbols.set(name, symbol);
+  const baseGlobalSymbols = globals.env.globalScope.symbols;
+  const baseGlobalTypes = globals.env.globalScope.types;
+  const symbols = createOverlayMap(baseGlobalSymbols);
+  const types = createOverlayMap(baseGlobalTypes);
+  let activeTypes: Map<string, LuauType> | undefined;
 
-  for (const [name, type] of globals.env.globalScope.types) env.globalScope.types.set(name, type);
+  let dataTypes: ReadonlyMap<string, LuauType> = globals.robloxDataTypes;
+  if (options.dataTypes !== undefined) {
+    const mergedDataTypes = new Map(globals.robloxDataTypes);
+    activeTypes = new Map();
+    for (const [name, type] of options.dataTypes) {
+      mergedDataTypes.set(name, type);
+      types.set(name, type);
+      activeTypes.set(name, type);
+    }
+    dataTypes = mergedDataTypes;
+  }
 
-  for (const [name, classType] of globals.env.classes) env.classes.set(name, classType);
+  let classes = globals.env.classes;
+  if (options.classes !== undefined) {
+    classes = new Map(globals.env.classes);
+    for (const [name, classType] of options.classes) classes.set(name, classType);
+  }
 
-  for (const [name, enumType] of globals.env.enums) env.enums.set(name, enumType);
-
-  if (options.classes !== undefined) for (const [name, classType] of options.classes) env.classes.set(name, classType);
-
-  const dataTypes = new Map([...globals.robloxDataTypes, ...(options.dataTypes ?? [])]);
-  for (const [name, type] of dataTypes) env.globalScope.types.set(name, type);
-
-  const ignoreState = options.ignoreState ?? { 'ignoredLines': new Set<number>() };
+  const globalScope: Scope = {
+    'id': 0,
+    'parent': undefined,
+    symbols,
+    types,
+    'kind': 'Global',
+    'range': undefined,
+  };
+  const env: TypeEnvironment = {
+    mode,
+    globalScope,
+    'currentScope': globalScope,
+    classes,
+    'enums': globals.env.enums,
+    'localBindings': [],
+  };
+  const ignoreState = options.ignoreState ?? EMPTY_IGNORE_STATE;
 
   return {
     env,
@@ -118,11 +310,26 @@ const createCheckerState = (options: CheckerOptions = {}): CheckerState => {
     'returnType': undefined,
     'isVariadic': false,
     'narrowings': undefined,
+    'narrowedScopeCount': 0,
     'branchWrites': undefined,
     'allSymbols': new Map(),
     'requireResolver': options.requireResolver,
     'modules': undefined,
     'exportedTypes': undefined,
+    baseGlobalSymbols,
+    'activeSlots': new Map(),
+    'symbolTrailSlots': [],
+    'symbolTrailPrevSym': [],
+    'symbolTrailPrevScope': [],
+    'scopeMarks': [],
+    baseGlobalTypes,
+    activeTypes,
+    'typeTrailNames': [],
+    'typeTrailPrev': [],
+    'typeMarks': [],
+    'loopDepth': 0,
+    'loopDepthStack': [],
+    'journal': undefined,
   };
 };
 
@@ -130,6 +337,9 @@ const resolveObjectType = (state: CheckerState, type: LuauType): LuauType => {
   const resolved = resolveType(type, state.env.classes);
   return resolved.kind === 'TypeReference' ? (state.dataTypes.get(resolved.name) ?? resolved) : resolved;
 };
+
+const shouldReportDiagnostic = (state: CheckerState, range: NodeRange): boolean =>
+  state.ignoreState.ignoredLines.size === 0 || isLineIgnored(state.ignoreState, rangeStartLine(range)) === false;
 
 const addDiagnostic = (
   state: CheckerState,
@@ -139,15 +349,20 @@ const addDiagnostic = (
   code = 'E000',
   tags?: ReadonlyArray<DiagnosticTag>,
 ): void => {
-  if (isLineIgnored(state.ignoreState, range.start.line)) return;
+  if (state.ignoreState.ignoredLines.size > 0 && isLineIgnored(state.ignoreState, rangeStartLine(range))) return;
   const diagnostic: TypeDiagnostic =
     tags === undefined ? { message, range, severity, code } : { message, range, severity, code, tags };
 
   state.diagnostics.push(diagnostic);
 };
 
-const trackSymbol = (state: CheckerState, name: string, type: LuauType): void => void state.allSymbols.set(name, type);
-
+const trackSymbol = (state: CheckerState, name: string, type: LuauType): void => {
+  state.allSymbols.set(name, type);
+  if (state.journal !== undefined) {
+    state.journal.allSymNames.push(name);
+    state.journal.allSymTypes.push(type);
+  }
+};
 const widenTypeForMutableVariable = (type: LuauType): LuauType => {
   if (type.kind === 'Literal')
     switch (type.baseType) {
@@ -213,7 +428,7 @@ const selectByTruthiness = (type: LuauType, truthy: boolean): LuauType => {
 };
 
 const refinedType = (state: CheckerState, symbol: Symbol): LuauType => {
-  if (state.narrowings !== undefined)
+  if (state.narrowedScopeCount > 0 && state.narrowings !== undefined)
     for (let scope: Scope | undefined = state.env.currentScope; scope !== undefined; scope = scope.parent) {
       const narrowed = state.narrowings.get(scope)?.get(symbol);
       if (narrowed !== undefined) return narrowed;
@@ -225,7 +440,7 @@ const refinedType = (state: CheckerState, symbol: Symbol): LuauType => {
 const narrowNonNil = (state: CheckerState, left: Expression, right: Expression): TypeNarrowing | undefined => {
   const id = right.kind === 'NilLiteral' ? left : left.kind === 'NilLiteral' ? right : undefined;
   if (id?.kind !== 'Identifier') return undefined;
-  const symbol = lookupSymbol(state.env, id.name);
+  const symbol = lookupStateSymbol(state, id.name);
   if (symbol === undefined) return undefined;
   const type = refinedType(state, symbol);
   const narrowedType = stripNilFromType(type);
@@ -246,7 +461,7 @@ const extractNarrowing = (state: CheckerState, condition: Expression): TypeNarro
     if (classType === undefined) return undefined;
 
     if (condition.object.kind !== 'Identifier') return undefined;
-    const symbol = lookupSymbol(state.env, condition.object.name);
+    const symbol = lookupStateSymbol(state, condition.object.name);
     return symbol === undefined ? undefined : { symbol, 'narrowedType': classType };
   }
 
@@ -261,7 +476,7 @@ const extractNarrowing = (state: CheckerState, condition: Expression): TypeNarro
   }
 
   if (condition.kind === 'Identifier') {
-    const symbol = lookupSymbol(state.env, condition.name);
+    const symbol = lookupStateSymbol(state, condition.name);
     if (symbol !== undefined) {
       const type = refinedType(state, symbol);
       const narrowedType = selectByTruthiness(type, true);
@@ -292,7 +507,7 @@ const extractTypeofNarrowing = (
   const [arg] = callSide.args;
   if (arg === undefined) return undefined;
   if (arg.kind !== 'Identifier') return undefined;
-  const symbol = lookupSymbol(state.env, arg.name);
+  const symbol = lookupStateSymbol(state, arg.name);
   if (symbol === undefined) return undefined;
 
   const typeName = litSide.value;
@@ -312,7 +527,7 @@ const extractTypeofNarrowing = (
       narrowedType = NilType;
       break;
     case 'table':
-      narrowedType = createTableType(new Map(), undefined);
+      narrowedType = createTableType(EMPTY_PROPERTIES);
       break;
     case 'function':
       narrowedType = createFunctionType([], AnyType);
@@ -335,12 +550,13 @@ const applyNarrowing = (
   if (refinements === undefined) {
     refinements = new Map();
     state.narrowings.set(scope, refinements);
+    state.narrowedScopeCount++;
   }
   refinements.set(narrowing.symbol, narrowing.narrowedType);
 };
 
 const invalidateNarrowing = (state: CheckerState, symbol: Symbol): void => {
-  if (state.narrowings === undefined) return;
+  if (state.narrowedScopeCount === 0 || state.narrowings === undefined) return;
   for (let scope: Scope | undefined = state.env.currentScope; scope !== undefined; scope = scope.parent) {
     state.narrowings.get(scope)?.delete(symbol);
     if (scope.kind === 'Conditional') {
@@ -383,18 +599,178 @@ const lookupClassProperty = (classType: ClassType, propertyName: string): ClassP
 
 /** Checks a Luau program for type errors and produces diagnostics. */
 export const checkProgram = (chunk: Chunk, options?: CheckerOptions): TypeCheckResult => {
-  const lastStatement = chunk.body[chunk.body.length - 1];
-  const totalLines = lastStatement !== undefined ? lastStatement.range.end.line : 1;
-  const ignoreState = parseIgnoreDirectives(chunk.comments, totalLines);
+  let stateOptions = options;
+  if (options?.ignoreState === undefined) {
+    const lastStatement = chunk.body[chunk.body.length - 1];
+    const totalLines = chunkLineCount(chunk) ?? (lastStatement !== undefined ? rangeEndLine(lastStatement.range) : 1);
+    const ignoreState = parseIgnoreDirectives(chunk.comments, totalLines);
+    stateOptions = options === undefined ? { ignoreState } : { ...options, ignoreState };
+  }
+  const state = createCheckerState(stateOptions);
+  const body = chunk.body;
+  const prefixJournal = options?.prefixJournal;
+  const prefixCount = options?.prefixStatementCount;
+  const recordJournal = options?.recordJournal === true && state.ignoreState.ignoredLines.size === 0;
+  let recorder: CheckerJournalRecorder | undefined;
+  let startIndex = 0;
 
-  const state = createCheckerState({ ...options, ignoreState });
-  checkBlock(state, chunk.body);
+  if (
+    prefixJournal !== undefined &&
+    prefixCount !== undefined &&
+    prefixCount > 0 &&
+    prefixJournal.mode === state.env.mode &&
+    prefixJournal.globals === stateOptions?.globals &&
+    options?.classes === undefined &&
+    options?.dataTypes === undefined &&
+    state.ignoreState.ignoredLines.size === 0 &&
+    prefixCount <= prefixJournal.safeCount &&
+    prefixCount <= body.length
+  ) {
+    let prefixMatches = true;
+    for (let i = 0; i < prefixCount; i++)
+      if (body[i] !== prefixJournal.stmts[i]) {
+        prefixMatches = false;
+        break;
+      }
+
+    if (prefixMatches) {
+      const last = prefixCount - 1;
+      const diagEnd = prefixJournal.diagEnds[last] ?? 0;
+      const bindingEnd = prefixJournal.bindingEnds[last] ?? 0;
+      const allSymEnd = prefixJournal.allSymLogEnds[last] ?? 0;
+      const globalSymEnd = prefixJournal.globalSymLogEnds[last] ?? 0;
+      const globalTypeEnd = prefixJournal.globalTypeLogEnds[last] ?? 0;
+      const exportTypeEnd = prefixJournal.exportTypeLogEnds[last] ?? 0;
+
+      for (let i = 0; i < diagEnd; i++) {
+        const diag = prefixJournal.diagnostics[i];
+        if (diag !== undefined) state.diagnostics.push(diag);
+      }
+      if (state.env.localBindings !== undefined)
+        for (let i = 0; i < bindingEnd; i++) {
+          const binding = prefixJournal.localBindings[i];
+          if (binding !== undefined) state.env.localBindings.push(binding);
+        }
+      for (let i = 0; i < allSymEnd; i++) {
+        const name = prefixJournal.allSymNames[i];
+        const symType = prefixJournal.allSymTypes[i];
+        if (name !== undefined && symType !== undefined) state.allSymbols.set(name, symType);
+      }
+      const globalScope = state.env.globalScope;
+      for (let i = 0; i < globalSymEnd; i++) {
+        const name = prefixJournal.globalSymNames[i];
+        const sym = prefixJournal.globalSymValues[i];
+        if (name !== undefined && sym !== undefined) {
+          globalScope.symbols.set(name, sym);
+          const existingSlot = state.activeSlots.get(name);
+          if (existingSlot === undefined) state.activeSlots.set(name, { 'symbol': sym, 'scope': globalScope });
+          else {
+            existingSlot.symbol = sym;
+            existingSlot.scope = globalScope;
+          }
+        }
+      }
+      if (globalTypeEnd > 0) {
+        const activeTypes = (state.activeTypes ??= new Map());
+        for (let i = 0; i < globalTypeEnd; i++) {
+          const name = prefixJournal.globalTypeNames[i];
+          const aliasType = prefixJournal.globalTypeValues[i];
+          if (name !== undefined && aliasType !== undefined) {
+            globalScope.types.set(name, aliasType);
+            activeTypes.set(name, aliasType);
+          }
+        }
+      }
+      if (exportTypeEnd > 0) {
+        const exported = (state.exportedTypes ??= new Map());
+        for (let i = 0; i < exportTypeEnd; i++) {
+          const name = prefixJournal.exportTypeNames[i];
+          const expType = prefixJournal.exportTypeValues[i];
+          if (name !== undefined && expType !== undefined) exported.set(name, expType);
+        }
+      }
+      if (recordJournal)
+        recorder = {
+          'mode': state.env.mode,
+          'globals': stateOptions?.globals,
+          'stmts': prefixJournal.stmts.slice(0, prefixCount),
+          'diagEnds': prefixJournal.diagEnds.slice(0, prefixCount),
+          'bindingEnds': prefixJournal.bindingEnds.slice(0, prefixCount),
+          'allSymLogEnds': prefixJournal.allSymLogEnds.slice(0, prefixCount),
+          'globalSymLogEnds': prefixJournal.globalSymLogEnds.slice(0, prefixCount),
+          'globalTypeLogEnds': prefixJournal.globalTypeLogEnds.slice(0, prefixCount),
+          'exportTypeLogEnds': prefixJournal.exportTypeLogEnds.slice(0, prefixCount),
+          'safeCount': prefixCount,
+          'allSymNames': prefixJournal.allSymNames.slice(0, allSymEnd),
+          'allSymTypes': prefixJournal.allSymTypes.slice(0, allSymEnd),
+          'globalSymNames': prefixJournal.globalSymNames.slice(0, globalSymEnd),
+          'globalSymValues': prefixJournal.globalSymValues.slice(0, globalSymEnd),
+          'globalTypeNames': prefixJournal.globalTypeNames.slice(0, globalTypeEnd),
+          'globalTypeValues': prefixJournal.globalTypeValues.slice(0, globalTypeEnd),
+          'exportTypeNames': prefixJournal.exportTypeNames.slice(0, exportTypeEnd),
+          'exportTypeValues': prefixJournal.exportTypeValues.slice(0, exportTypeEnd),
+          'diagnostics': state.diagnostics,
+          'localBindings': state.env.localBindings ?? [],
+        };
+      startIndex = prefixCount;
+    }
+  }
+
+  if (recordJournal) {
+    recorder ??= {
+      'mode': state.env.mode,
+      'globals': stateOptions?.globals,
+      'stmts': [],
+      'diagEnds': [],
+      'bindingEnds': [],
+      'allSymLogEnds': [],
+      'globalSymLogEnds': [],
+      'globalTypeLogEnds': [],
+      'exportTypeLogEnds': [],
+      'safeCount': 0,
+      'allSymNames': [],
+      'allSymTypes': [],
+      'globalSymNames': [],
+      'globalSymValues': [],
+      'globalTypeNames': [],
+      'globalTypeValues': [],
+      'exportTypeNames': [],
+      'exportTypeValues': [],
+      'diagnostics': state.diagnostics,
+      'localBindings': state.env.localBindings ?? [],
+    };
+    state.journal = recorder;
+    const localBindings = state.env.localBindings;
+    for (let i = startIndex; i < body.length; i++) {
+      const stmt = body[i];
+      if (stmt === undefined) continue;
+      checkStatement(state, stmt);
+      recorder.stmts.push(stmt);
+      recorder.diagEnds.push(state.diagnostics.length);
+      recorder.bindingEnds.push(localBindings?.length ?? 0);
+      recorder.allSymLogEnds.push(recorder.allSymNames.length);
+      recorder.globalSymLogEnds.push(recorder.globalSymNames.length);
+      recorder.globalTypeLogEnds.push(recorder.globalTypeNames.length);
+      recorder.exportTypeLogEnds.push(recorder.exportTypeNames.length);
+      if (
+        recorder.safeCount === i &&
+        state.modules === undefined &&
+        state.narrowings?.has(state.env.globalScope) !== true
+      )
+        recorder.safeCount++;
+    }
+  } else
+    for (let i = startIndex; i < body.length; i++) {
+      const stmt = body[i];
+      if (stmt !== undefined) checkStatement(state, stmt);
+    }
 
   return {
     'diagnostics': state.diagnostics,
     'environment': state.env,
     'allSymbols': state.allSymbols,
     'exportedTypes': state.exportedTypes,
+    'journal': recorder,
   };
 };
 
@@ -476,9 +852,9 @@ const checkStatement = (state: CheckerState, stmt: Statement): void => {
       break;
 
     case 'DoStatement':
-      enterScope(state.env, 'Block', stmt.range);
+      pushScope(state, 'Block', stmt.range);
       checkBlock(state, stmt.body);
-      exitScope(state.env);
+      popScope(state);
       break;
 
     case 'ReturnStatement':
@@ -487,7 +863,7 @@ const checkStatement = (state: CheckerState, stmt: Statement): void => {
 
     case 'BreakStatement':
     case 'ContinueStatement':
-      if (isInLoopScope(state.env) === false)
+      if (state.loopDepth === 0)
         addDiagnostic(
           state,
           `${stmt.kind === 'BreakStatement' ? 'break' : 'continue'} outside of loop`,
@@ -506,6 +882,10 @@ const checkStatement = (state: CheckerState, stmt: Statement): void => {
       if (state.env.currentScope === state.env.globalScope) {
         state.exportedTypes ??= new Map();
         state.exportedTypes.set(stmt.declaration.name.name, type);
+        if (state.journal !== undefined) {
+          state.journal.exportTypeNames.push(stmt.declaration.name.name);
+          state.journal.exportTypeValues.push(type);
+        }
       }
       break;
     }
@@ -568,11 +948,11 @@ const resolveDocTypeAnnotation = (state: CheckerState, typeStr: string): LuauTyp
     case 'void':
       return NilType;
     case 'table':
-      return createTableType(new Map());
+      return createTableType(EMPTY_PROPERTIES);
     case 'function':
       return createFunctionType([], AnyType);
     default: {
-      const alias = lookupTypeAlias(state.env, trimmed);
+      const alias = lookupStateTypeAlias(state, trimmed);
       if (alias !== undefined) return alias;
       const classType = state.env.classes.get(trimmed);
       if (classType !== undefined) return classType;
@@ -581,63 +961,110 @@ const resolveDocTypeAnnotation = (state: CheckerState, typeStr: string): LuauTyp
   }
 };
 
-const checkLocalDeclaration = (state: CheckerState, decl: LocalDeclaration): void => {
-  const valueTypes: LuauType[] = [];
+const bindLocalName = (
+  state: CheckerState,
+  name: Identifier,
+  annotatedType: TypeAnnotation | undefined,
+  value: LuauType | undefined,
+  initializerExpr: Expression | undefined,
+  docComment: DocComment | undefined,
+  visibleFrom: LocalDeclaration['range']['end'],
+  isConst: boolean,
+): void => {
+  const valueType = value ?? AnyType;
+  let declaredType: LuauType;
 
+  if (annotatedType !== undefined) {
+    declaredType = resolveTypeAnnotation(state, annotatedType);
+
+    if (
+      value !== undefined &&
+      state.env.mode !== 'nonstrict' &&
+      isAssignable(valueType, declaredType, getCovariantContext(state.env.mode)) === false &&
+      shouldReportDiagnostic(state, name.range)
+    )
+      addDiagnostic(
+        state,
+        `Type '${typeToString(valueType)}' is not assignable to type '${typeToString(declaredType)}'`,
+        name.range,
+        'error',
+        'E002',
+      );
+  } else if (docComment !== undefined && docComment.type !== undefined) {
+    const docType = resolveDocTypeAnnotation(state, docComment.type);
+    declaredType = docType !== undefined ? docType : widenTypeForMutableVariable(valueType);
+  } else declaredType = widenTypeForMutableVariable(valueType);
+  const symbol = defineStateSymbol(
+    state,
+    name.name,
+    declaredType,
+    'Variable',
+    isConst === false,
+    docComment,
+    name.range,
+    visibleFrom,
+  );
+  if (state.modules !== undefined) {
+    let initializer = initializerExpr;
+    while (initializer?.kind === 'ParenthesizedExpression') initializer = initializer.expression;
+    const module = initializer?.kind === 'CallExpression' ? state.modules.get(initializer) : undefined;
+    if (module !== undefined) state.modules.set(symbol, module);
+  }
+  trackSymbol(state, name.name, declaredType);
+};
+
+const checkLocalDeclaration = (state: CheckerState, decl: LocalDeclaration): void => {
+  const docComment = decl.docComment;
+  if (decl.names.length === 1 && decl.values.length <= 1) {
+    const firstName = decl.names[0];
+    if (firstName === undefined) return;
+    const firstExpr = decl.values[0];
+    const firstValue = firstExpr !== undefined ? inferExpression(state, firstExpr) : undefined;
+    bindLocalName(
+      state,
+      firstName,
+      decl.types[0],
+      firstValue,
+      firstExpr,
+      docComment,
+      rangeEndPosition(decl.range),
+      decl.isConst,
+    );
+    return;
+  }
+
+  const valueTypes: LuauType[] = [];
   for (const value of decl.values) valueTypes.push(inferExpression(state, value));
 
-  const docComment = decl.docComment;
-
-  for (const [i, name] of decl.names.entries()) {
-    const annotatedType = decl.types[i];
-    const value = valueTypes[i];
-    const hasValue = value !== undefined;
-    const valueType = value ?? AnyType;
-
-    let declaredType: LuauType;
-
-    if (annotatedType !== undefined) {
-      declaredType = resolveTypeAnnotation(state, annotatedType);
-
-      if (
-        hasValue &&
-        state.env.mode !== 'nonstrict' &&
-        isAssignable(valueType, declaredType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false
-      )
-        addDiagnostic(
-          state,
-          `Type '${typeToString(valueType)}' is not assignable to type '${typeToString(declaredType)}'`,
-          name.range,
-          'error',
-          'E002',
-        );
-    } else if (docComment !== undefined && docComment.type !== undefined) {
-      const docType = resolveDocTypeAnnotation(state, docComment.type);
-      declaredType = docType !== undefined ? docType : widenTypeForMutableVariable(valueType);
-    } else declaredType = widenTypeForMutableVariable(valueType);
-
-    defineSymbol(state.env, name.name, declaredType, 'Variable', decl.isConst === false, docComment, {
-      'declaration': name.range,
-      'visibleFrom': decl.range.end,
-    });
-    if (state.modules !== undefined) {
-      let initializer = decl.values[i];
-      while (initializer?.kind === 'ParenthesizedExpression') initializer = initializer.expression;
-      const module = initializer?.kind === 'CallExpression' ? state.modules.get(initializer) : undefined;
-      const symbol = module === undefined ? undefined : state.env.currentScope.symbols.get(name.name);
-      if (module !== undefined && symbol !== undefined) state.modules.set(symbol, module);
-    }
-    trackSymbol(state, name.name, declaredType);
+  for (let i = 0; i < decl.names.length; i++) {
+    const name = decl.names[i];
+    if (name === undefined) continue;
+    bindLocalName(
+      state,
+      name,
+      decl.types[i],
+      valueTypes[i],
+      decl.values[i],
+      docComment,
+      rangeEndPosition(decl.range),
+      decl.isConst,
+    );
   }
 };
 
 const checkLocalFunction = (state: CheckerState, decl: LocalFunction): void => {
-  if (decl.isConst) defineSymbol(state.env, decl.name.name, AnyType, 'Function', false);
+  if (decl.isConst) defineStateSymbol(state, decl.name.name, AnyType, 'Function', false);
   const funcType = checkFunctionExpressionWithDocComment(state, decl.func, decl.docComment);
-  defineSymbol(state.env, decl.name.name, funcType, 'Function', decl.isConst === false, decl.docComment, {
-    'declaration': decl.name.range,
-    'visibleFrom': decl.name.range.start,
-  });
+  defineStateSymbol(
+    state,
+    decl.name.name,
+    funcType,
+    'Function',
+    decl.isConst === false,
+    decl.docComment,
+    decl.name.range,
+    rangeStartPosition(decl.name.range),
+  );
   trackSymbol(state, decl.name.name, funcType);
 };
 
@@ -648,22 +1075,29 @@ const checkFunctionDeclaration = (state: CheckerState, decl: FunctionDeclaration
     let bindingScope = state.env.currentScope;
 
     if (decl.isLocal === false) {
-      while (bindingScope.parent !== undefined && bindingScope.symbols.has(decl.name.base.name) === false)
-        bindingScope = bindingScope.parent;
-
-      const existing = bindingScope.symbols.get(decl.name.base.name);
+      const slot = state.activeSlots.get(decl.name.base.name);
+      const existing = slot?.symbol ?? state.baseGlobalSymbols.get(decl.name.base.name);
       if (existing !== undefined) {
         if (rejectConstReassignment(state, decl.name.base, existing)) return;
         invalidateNarrowing(state, existing);
       }
-      if (existing === undefined || existing.kind === 'Global') bindingScope = state.env.globalScope;
+      bindingScope =
+        existing === undefined || existing.kind === 'Global'
+          ? state.env.globalScope
+          : (slot?.scope ?? state.env.globalScope);
     }
 
-    defineSymbol(state.env, decl.name.base.name, funcType, 'Function', true, decl.docComment, {
-      'declaration': decl.name.base.range,
-      'visibleFrom': decl.name.base.range.start,
-      'scope': bindingScope,
-    });
+    defineStateSymbol(
+      state,
+      decl.name.base.name,
+      funcType,
+      'Function',
+      true,
+      decl.docComment,
+      decl.name.base.range,
+      rangeStartPosition(decl.name.base.range),
+      bindingScope,
+    );
     trackSymbol(state, decl.name.base.name, funcType);
   }
 };
@@ -676,22 +1110,27 @@ const checkFunctionExpressionWithDocComment = (
   func: FunctionExpression,
   docComment: DocComment | undefined,
 ): FunctionType => {
-  enterScope(state.env, 'Function', func.range);
+  pushScope(state, 'Function', func.range);
 
-  const typeParams: TypeParameterDef[] = [];
-  if (func.typeParams !== undefined)
+  let typeParams: TypeParameterDef[] | undefined;
+  if (func.typeParams !== undefined && func.typeParams.length > 0) {
+    typeParams = [];
     for (const param of func.typeParams) {
       const constraint = param.constraint !== undefined ? resolveTypeAnnotation(state, param.constraint) : undefined;
       const defaultType = param.defaultType !== undefined ? resolveTypeAnnotation(state, param.defaultType) : undefined;
       typeParams.push({ 'name': param.name, constraint, defaultType });
     }
+  }
 
-  const docParamTypes = new Map<string, LuauType>();
-  if (docComment !== undefined)
+  let docParamTypes: Map<string, LuauType> | undefined;
+  if (docComment !== undefined && docComment.params.length > 0)
     for (const docParam of docComment.params)
       if (docParam.type !== undefined) {
         const resolvedType = resolveDocTypeAnnotation(state, docParam.type);
-        if (resolvedType !== undefined) docParamTypes.set(docParam.name, resolvedType);
+        if (resolvedType !== undefined) {
+          docParamTypes ??= new Map();
+          docParamTypes.set(docParam.name, resolvedType);
+        }
       }
 
   const params: FunctionParam[] = [];
@@ -700,12 +1139,18 @@ const checkFunctionExpressionWithDocComment = (
       const paramType =
         param.type !== undefined
           ? resolveTypeAnnotation(state, param.type)
-          : (docParamTypes.get(param.name.name) ?? AnyType);
+          : (docParamTypes?.get(param.name.name) ?? AnyType);
       params.push({ 'name': param.name.name, 'type': paramType, 'optional': false });
-      defineSymbol(state.env, param.name.name, paramType, 'Parameter', false, undefined, {
-        'declaration': param.name.range,
-        'visibleFrom': param.name.range.end,
-      });
+      defineStateSymbol(
+        state,
+        param.name.name,
+        paramType,
+        'Parameter',
+        false,
+        undefined,
+        param.name.range,
+        rangeEndPosition(param.name.range),
+      );
       trackSymbol(state, param.name.name, paramType);
     } else if (param.isVariadic) {
       const varargType = param.type !== undefined ? resolveTypeAnnotation(state, param.type) : AnyType;
@@ -728,7 +1173,8 @@ const checkFunctionExpressionWithDocComment = (
     declaredReturnType !== undefined &&
     state.env.mode === 'strict' &&
     (declaredReturnType.kind !== 'Primitive' || declaredReturnType.name !== 'nil') &&
-    blockAlwaysExits(func.body) === false
+    blockAlwaysExits(func.body) === false &&
+    shouldReportDiagnostic(state, func.range)
   )
     addDiagnostic(
       state,
@@ -737,12 +1183,15 @@ const checkFunctionExpressionWithDocComment = (
       'error',
       'E013',
     );
-
   state.returnType = savedReturnType;
   state.isVariadic = savedVariadic;
-  exitScope(state.env);
+  popScope(state);
 
-  return createFunctionType(params, declaredReturnType ?? AnyType, { typeParams, 'isVariadic': func.isVariadic });
+  return createFunctionType(
+    params,
+    declaredReturnType ?? AnyType,
+    typeParams === undefined ? { 'isVariadic': func.isVariadic } : { typeParams, 'isVariadic': func.isVariadic },
+  );
 };
 
 const rejectConstReassignment = (state: CheckerState, target: Identifier, symbol: Symbol): boolean => {
@@ -752,14 +1201,25 @@ const rejectConstReassignment = (state: CheckerState, target: Identifier, symbol
 };
 
 const checkAssignment = (state: CheckerState, stmt: Assignment): void => {
-  const valueTypes: LuauType[] = stmt.values.map(v => inferExpression(state, v));
+  const isSingle = stmt.targets.length === 1 && stmt.values.length <= 1;
+  let singleValueType: LuauType | undefined;
+  let valueTypes: LuauType[] | undefined;
+  if (isSingle) {
+    const firstVal = stmt.values[0];
+    singleValueType = firstVal !== undefined ? inferExpression(state, firstVal) : NilType;
+  } else {
+    valueTypes = [];
+    for (const v of stmt.values) valueTypes.push(inferExpression(state, v));
+  }
 
-  for (const [i, target] of stmt.targets.entries()) {
-    const valueType = valueTypes[i] ?? NilType;
+  for (let i = 0; i < stmt.targets.length; i++) {
+    const target = stmt.targets[i];
+    if (target === undefined) continue;
+    const valueType = isSingle ? (singleValueType ?? NilType) : (valueTypes?.[i] ?? NilType);
 
     let targetType: LuauType;
     if (target.kind === 'Identifier') {
-      const symbol = lookupSymbol(state.env, target.name);
+      const symbol = lookupStateSymbol(state, target.name);
       if (symbol !== undefined) {
         if (rejectConstReassignment(state, target, symbol)) continue;
         invalidateNarrowing(state, symbol);
@@ -770,7 +1230,8 @@ const checkAssignment = (state: CheckerState, stmt: Assignment): void => {
     if (
       targetType.kind !== 'Any' &&
       state.env.mode !== 'nonstrict' &&
-      isAssignable(valueType, targetType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false
+      isAssignable(valueType, targetType, getCovariantContext(state.env.mode)) === false &&
+      shouldReportDiagnostic(state, target.range)
     )
       addDiagnostic(
         state,
@@ -784,7 +1245,7 @@ const checkAssignment = (state: CheckerState, stmt: Assignment): void => {
 
 const checkCompoundAssignment = (state: CheckerState, stmt: CompoundAssignment): void => {
   const target = stmt.target;
-  const symbol = target.kind === 'Identifier' ? lookupSymbol(state.env, target.name) : undefined;
+  const symbol = target.kind === 'Identifier' ? lookupStateSymbol(state, target.name) : undefined;
   const rejected =
     target.kind === 'Identifier' && symbol !== undefined && rejectConstReassignment(state, target, symbol);
   const targetType = rejected
@@ -797,25 +1258,23 @@ const checkCompoundAssignment = (state: CheckerState, stmt: CompoundAssignment):
 
   if (rejected || state.env.mode === 'nonstrict') return;
 
-  const numericOps = ['+=', '-=', '*=', '/=', '//=', '%=', '^='];
-  const stringOps = ['..='];
-
-  if (numericOps.includes(stmt.operator)) {
-    if (isSubtype(targetType, NumberType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false)
+  if (Object.hasOwn(COMPOUND_NUMERIC_OPS, stmt.operator)) {
+    const ctx = getCovariantContext(state.env.mode);
+    if (isSubtype(targetType, NumberType, ctx) === false)
       addDiagnostic(state, `Operator '${stmt.operator}' requires numeric operand`, stmt.target.range, 'error', 'E003');
-    if (isSubtype(valueType, NumberType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false)
+    if (isSubtype(valueType, NumberType, ctx) === false)
       addDiagnostic(state, `Operator '${stmt.operator}' requires numeric operand`, stmt.value.range, 'error', 'E003');
-  } else if (stringOps.includes(stmt.operator)) {
-    const stringOrNumber = createUnionType([StringType, NumberType]);
-    if (isSubtype(targetType, stringOrNumber, { 'mode': state.env.mode, 'variance': 'covariant' }) === false)
-      addDiagnostic(
-        state,
-        `Operator '${stmt.operator}' requires string or number operand`,
-        stmt.target.range,
-        'error',
-        'E003',
-      );
-  }
+  } else if (
+    stmt.operator === '..=' &&
+    isSubtype(targetType, STRING_OR_NUMBER_TYPE, getCovariantContext(state.env.mode)) === false
+  )
+    addDiagnostic(
+      state,
+      `Operator '${stmt.operator}' requires string or number operand`,
+      stmt.target.range,
+      'error',
+      'E003',
+    );
 };
 
 const checkConditionalBranch = (
@@ -826,10 +1285,10 @@ const checkConditionalBranch = (
 ): Set<Symbol> | undefined => {
   const outerWrites = state.branchWrites;
   state.branchWrites = undefined;
-  enterScope(state.env, 'Conditional', range);
+  pushScope(state, 'Conditional', range);
   applyNarrowing(state, narrowing);
   checkBlock(state, body);
-  exitScope(state.env);
+  popScope(state);
   const writes = state.branchWrites;
   state.branchWrites = outerWrites;
   return writes !== undefined && blockAlwaysExits(body) === false ? writes : undefined;
@@ -854,10 +1313,9 @@ const checkIfStatement = (state: CheckerState, stmt: IfStatement): void => {
   }
 
   if (stmt.elseBody !== undefined) {
-    const nextWrites = checkConditionalBranch(state, stmt.elseBody, {
-      'start': stmt.elseBody[0]?.range.start ?? stmt.range.end,
-      'end': stmt.range.end,
-    });
+    const elseRange =
+      stmt.elseBody[0] !== undefined ? spanRanges(stmt.elseBody[0].range, stmt.range) : emptyRangeAtEnd(stmt.range);
+    const nextWrites = checkConditionalBranch(state, stmt.elseBody, elseRange);
     if (writes === undefined) writes = nextWrites;
     else if (nextWrites !== undefined) for (const symbol of nextWrites) writes.add(symbol);
   }
@@ -870,16 +1328,16 @@ const checkIfStatement = (state: CheckerState, stmt: IfStatement): void => {
 
 const checkWhileStatement = (state: CheckerState, stmt: WhileStatement): void => {
   inferExpression(state, stmt.condition);
-  enterScope(state.env, 'Loop', stmt.range);
+  pushScope(state, 'Loop', stmt.range);
   checkBlock(state, stmt.body);
-  exitScope(state.env);
+  popScope(state);
 };
 
 const checkRepeatStatement = (state: CheckerState, stmt: RepeatStatement): void => {
-  enterScope(state.env, 'Loop', stmt.range);
+  pushScope(state, 'Loop', stmt.range);
   checkBlock(state, stmt.body);
   inferExpression(state, stmt.condition);
-  exitScope(state.env);
+  popScope(state);
 };
 
 const checkForNumeric = (state: CheckerState, stmt: ForNumeric): void => {
@@ -888,25 +1346,29 @@ const checkForNumeric = (state: CheckerState, stmt: ForNumeric): void => {
   const stepType = stmt.step !== undefined ? inferExpression(state, stmt.step) : NumberType;
 
   if (state.env.mode !== 'nonstrict') {
-    if (isSubtype(startType, NumberType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false)
+    const ctx = getCovariantContext(state.env.mode);
+    if (isSubtype(startType, NumberType, ctx) === false)
       addDiagnostic(state, 'For loop start must be a number', stmt.start.range, 'error', 'E004');
-    if (isSubtype(endType, NumberType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false)
+    if (isSubtype(endType, NumberType, ctx) === false)
       addDiagnostic(state, 'For loop end must be a number', stmt.end.range, 'error', 'E004');
-    if (
-      isSubtype(stepType, NumberType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false &&
-      stmt.step !== undefined
-    )
+    if (stmt.step !== undefined && isSubtype(stepType, NumberType, ctx) === false)
       addDiagnostic(state, 'For loop step must be a number', stmt.step.range, 'error', 'E004');
   }
 
-  enterScope(state.env, 'Loop', stmt.range);
-  defineSymbol(state.env, stmt.variable.name, NumberType, 'Variable', true, undefined, {
-    'declaration': stmt.variable.range,
-    'visibleFrom': stmt.bodyStart,
-  });
+  pushScope(state, 'Loop', stmt.range);
+  defineStateSymbol(
+    state,
+    stmt.variable.name,
+    NumberType,
+    'Variable',
+    true,
+    undefined,
+    stmt.variable.range,
+    stmt.bodyStart,
+  );
   trackSymbol(state, stmt.variable.name, NumberType);
   checkBlock(state, stmt.body);
-  exitScope(state.env);
+  popScope(state);
 };
 
 const inferForGenericTypes = (state: CheckerState, stmt: ForGeneric): LuauType[] => {
@@ -958,54 +1420,58 @@ const checkForGeneric = (state: CheckerState, stmt: ForGeneric): void => {
 
   const inferredTypes = inferForGenericTypes(state, stmt);
 
-  enterScope(state.env, 'Loop', stmt.range);
+  pushScope(state, 'Loop', stmt.range);
 
-  for (const [i, variable] of stmt.variables.entries()) {
+  for (let i = 0; i < stmt.variables.length; i++) {
+    const variable = stmt.variables[i];
+    if (variable === undefined) continue;
     const varType = inferredTypes[i] ?? AnyType;
-    defineSymbol(state.env, variable.name, varType, 'Variable', true, undefined, {
-      'declaration': variable.range,
-      'visibleFrom': stmt.bodyStart,
-    });
+    defineStateSymbol(state, variable.name, varType, 'Variable', true, undefined, variable.range, stmt.bodyStart);
     trackSymbol(state, variable.name, varType);
   }
 
   checkBlock(state, stmt.body);
-  exitScope(state.env);
+  popScope(state);
 };
 
 const checkReturnStatement = (state: CheckerState, stmt: ReturnStatement): void => {
-  const returnTypes = stmt.values.map(v => inferExpression(state, v));
-
-  if (state.returnType !== undefined && state.env.mode !== 'nonstrict') {
-    const actualReturnType = returnTypes[0] ?? NilType;
-
-    if (isAssignable(actualReturnType, state.returnType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false)
-      addDiagnostic(
-        state,
-        `Return type '${typeToString(actualReturnType)}' is not assignable to expected type '${typeToString(state.returnType)}'`,
-        stmt.range,
-        'error',
-        'E005',
-      );
+  const firstExpr = stmt.values[0];
+  const actualReturnType = firstExpr !== undefined ? inferExpression(state, firstExpr) : NilType;
+  for (let i = 1; i < stmt.values.length; i++) {
+    const expr = stmt.values[i];
+    if (expr !== undefined) inferExpression(state, expr);
   }
-};
 
+  if (
+    state.returnType !== undefined &&
+    state.env.mode !== 'nonstrict' &&
+    isAssignable(actualReturnType, state.returnType, getCovariantContext(state.env.mode)) === false &&
+    shouldReportDiagnostic(state, stmt.range)
+  )
+    addDiagnostic(
+      state,
+      `Return type '${typeToString(actualReturnType)}' is not assignable to expected type '${typeToString(state.returnType)}'`,
+      stmt.range,
+      'error',
+      'E005',
+    );
+};
 const checkTypeAlias = (state: CheckerState, stmt: TypeAlias): LuauType => {
-  defineTypeAlias(state.env, stmt.name.name, { 'kind': 'TypeReference', 'name': stmt.name.name });
+  defineStateTypeAlias(state, stmt.name.name, { 'kind': 'TypeReference', 'name': stmt.name.name });
 
   if (stmt.typeParams !== undefined && stmt.typeParams.length > 0) {
-    enterScope(state.env, 'Block', stmt.range);
+    pushScope(state, 'Block', stmt.range);
     for (const param of stmt.typeParams) {
       const defaultType = param.defaultType !== undefined ? resolveTypeAnnotation(state, param.defaultType) : AnyType;
-      defineTypeAlias(state.env, param.name, defaultType);
+      defineStateTypeAlias(state, param.name, defaultType);
     }
   }
 
   const resolvedType = resolveTypeAnnotation(state, stmt.type);
 
-  if (stmt.typeParams !== undefined && stmt.typeParams.length > 0) exitScope(state.env);
+  if (stmt.typeParams !== undefined && stmt.typeParams.length > 0) popScope(state);
 
-  defineTypeAlias(state.env, stmt.name.name, resolvedType);
+  defineStateTypeAlias(state, stmt.name.name, resolvedType);
   return resolvedType;
 };
 
@@ -1072,7 +1538,10 @@ const inferExpression = (state: CheckerState, expr: Expression): LuauType => {
             if (fieldProp === undefined) continue;
             const fieldType = resolveType(fieldProp.type, state.env.classes);
             const targetType = resolveType(targetProp.type, state.env.classes);
-            if (isAssignable(fieldType, targetType, { 'mode': state.env.mode, 'variance': 'covariant' }) === false)
+            if (
+              isAssignable(fieldType, targetType, getCovariantContext(state.env.mode)) === false &&
+              shouldReportDiagnostic(state, field.value.range)
+            )
               addDiagnostic(
                 state,
                 `Type '${typeToString(fieldType)}' is not assignable to type '${typeToString(targetType)}' for field '${field.key.name}'`,
@@ -1082,7 +1551,6 @@ const inferExpression = (state: CheckerState, expr: Expression): LuauType => {
               );
           }
       }
-
       return castType;
     }
 
@@ -1101,7 +1569,7 @@ const inferExpression = (state: CheckerState, expr: Expression): LuauType => {
 };
 
 const inferIdentifier = (state: CheckerState, id: Identifier): LuauType => {
-  const symbol = lookupSymbol(state.env, id.name);
+  const symbol = lookupStateSymbol(state, id.name);
 
   if (symbol === undefined) {
     if (state.env.mode === 'strict') addDiagnostic(state, `Unknown identifier '${id.name}'`, id.range, 'error', 'E006');
@@ -1111,17 +1579,107 @@ const inferIdentifier = (state: CheckerState, id: Identifier): LuauType => {
   return refinedType(state, symbol);
 };
 
+const leafDedupKey = (type: LuauType): string | undefined => {
+  switch (type.kind) {
+    case 'Primitive':
+      return `P:${type.name}`;
+    case 'Literal':
+      return `L:${type.baseType}:${String(type.value)}`;
+    case 'Enum':
+      return `E:${type.name}`;
+    case 'TypeVariable':
+      return `V:${type.id}`;
+    default:
+      return undefined;
+  }
+};
+
+const commonElementTypes = (elementTypes: ReadonlyArray<LuauType>, ctx: SubtypeContext): LuauType => {
+  const count = elementTypes.length;
+  const first = elementTypes[0];
+  if (first === undefined) return AnyType;
+  if (count === 1) return first;
+
+  let allIdentical = true;
+  for (let i = 1; i < count; i++)
+    if (elementTypes[i] !== first) {
+      allIdentical = false;
+      break;
+    }
+  if (allIdentical) return first;
+
+  let onlySimpleLeaves = true;
+  let hasString = false;
+  let hasNumber = false;
+  let hasBoolean = false;
+  for (let i = 0; i < count; i++) {
+    const t = elementTypes[i];
+    if (t === undefined) continue;
+    if (t.kind === 'Primitive') {
+      if (t.name === 'string') hasString = true;
+      else if (t.name === 'number') hasNumber = true;
+      else if (t.name === 'boolean') hasBoolean = true;
+    } else if (t.kind !== 'Literal' && t.kind !== 'Enum' && t.kind !== 'TypeVariable') {
+      onlySimpleLeaves = false;
+      break;
+    }
+  }
+
+  if (onlySimpleLeaves) {
+    const seen = new Set<string>();
+    const unique: LuauType[] = [];
+    for (let i = 0; i < count; i++) {
+      const t = elementTypes[i];
+      if (t === undefined) continue;
+      if (
+        t.kind === 'Literal' &&
+        ((t.baseType === 'string' && hasString) ||
+          (t.baseType === 'number' && hasNumber) ||
+          (t.baseType === 'boolean' && hasBoolean))
+      )
+        continue;
+      const key = leafDedupKey(t);
+      if (key === undefined || seen.has(key)) continue;
+      seen.add(key);
+      unique.push(t);
+    }
+    const only = unique[0];
+    if (unique.length === 1 && only !== undefined) return only;
+    if (unique.length > 1) return { 'kind': 'Union', 'types': unique };
+  }
+
+  let elementType = first;
+  for (let i = 1; i < count; i++) {
+    const next = elementTypes[i];
+    if (next !== undefined) elementType = commonType(elementType, next, ctx);
+  }
+  return elementType;
+};
+
 const inferTableExpression = (state: CheckerState, table: TableExpression): TableType => {
-  const properties = new Map<string, PropertyType>();
+  if (table.fields.length === 0) return createTableType(EMPTY_PROPERTIES);
+
+  let properties: Map<string, PropertyType> | undefined;
   let isArray = true;
   let arrayIndex = 1;
   const elementTypes: LuauType[] = [];
+
+  const ensureProperties = (): Map<string, PropertyType> => {
+    if (properties !== undefined) return properties;
+    properties = new Map();
+    for (let i = 0; i < elementTypes.length; i++) {
+      const elementType = elementTypes[i];
+      if (elementType !== undefined)
+        properties.set(String(i + 1), { 'type': elementType, 'readonly': false, 'optional': false });
+    }
+    return properties;
+  };
 
   for (const field of table.fields)
     switch (field.kind) {
       case 'TableFieldKey':
         isArray = false;
-        properties.set(field.key.name, {
+        ensureProperties().set(field.key.name, {
           'type': inferExpression(state, field.value),
           'readonly': false,
           'optional': false,
@@ -1130,16 +1688,17 @@ const inferTableExpression = (state: CheckerState, table: TableExpression): Tabl
 
       case 'TableFieldIndex': {
         isArray = false;
+        const propMap = ensureProperties();
         const indexType = inferExpression(state, field.index);
         const valueType = inferExpression(state, field.value);
         if (field.index.kind === 'StringLiteral')
-          properties.set(field.index.value, {
+          propMap.set(field.index.value, {
             'type': valueType,
             'readonly': false,
             'optional': false,
           });
         else if (indexType.kind === 'Literal' && indexType.baseType === 'string')
-          properties.set(String(indexType.value), {
+          propMap.set(String(indexType.value), {
             'type': valueType,
             'readonly': false,
             'optional': false,
@@ -1149,24 +1708,21 @@ const inferTableExpression = (state: CheckerState, table: TableExpression): Tabl
 
       case 'TableFieldValue': {
         const valueType = inferExpression(state, field.value);
-        if (isArray) elementTypes.push(valueType);
-        properties.set(String(arrayIndex++), { 'type': valueType, 'readonly': false, 'optional': false });
+        if (isArray) {
+          elementTypes.push(valueType);
+          arrayIndex++;
+        } else
+          ensureProperties().set(String(arrayIndex++), { 'type': valueType, 'readonly': false, 'optional': false });
         break;
       }
     }
 
-  if (isArray && elementTypes.length > 0) {
-    const elementType = elementTypes.reduce((a, b) =>
-      commonType(a, b, { 'mode': state.env.mode, 'variance': 'covariant' }),
-    );
-    return createArrayType(elementType);
-  }
+  if (isArray && elementTypes.length > 0)
+    return createArrayType(commonElementTypes(elementTypes, getCovariantContext(state.env.mode)));
 
-  return createTableType(properties);
+  return createTableType(properties ?? EMPTY_PROPERTIES);
 };
 
-const arithmeticOps = new Set(['+', '-', '*', '/', '//', '%', '^']);
-const comparisonOps = new Set(['<', '<=', '>', '>=']);
 const mathTypeNames = new Set(['Vector3', 'Vector2', 'CFrame', 'UDim', 'UDim2', 'Color3']);
 
 const hasMathMembers = (t: TableType): boolean => {
@@ -1203,54 +1759,76 @@ const getMathType = (t: LuauType): LuauType | undefined => {
   return undefined;
 };
 
+const checkNumericOperand = (state: CheckerState, operator: string, original: LuauType, range: NodeRange): void => {
+  if (
+    (original.kind === 'Primitive' && original.name === 'number') ||
+    (original.kind === 'Literal' && original.baseType === 'number') ||
+    original.kind === 'Any' ||
+    original.kind === 'Error'
+  )
+    return;
+
+  const resolved = resolveType(original, state.env.classes);
+  if (isNumericCompatible(resolved) === false) {
+    if (shouldReportDiagnostic(state, range))
+      addDiagnostic(
+        state,
+        `Operator '${operator}' cannot be applied to type '${typeToString(original)}'`,
+        range,
+        'error',
+        'E011',
+      );
+  } else if (
+    isDefinitelyNumeric(resolved) === false &&
+    state.env.mode !== 'nonstrict' &&
+    shouldReportDiagnostic(state, range)
+  )
+    addDiagnostic(
+      state,
+      `Operator '${operator}' cannot be applied to type '${typeToString(original)}'`,
+      range,
+      'error',
+      'E011',
+    );
+};
 const inferBinaryExpression = (state: CheckerState, expr: BinaryExpression): LuauType => {
   const leftType = inferExpression(state, expr.left);
   const rightType = inferExpression(state, expr.right);
 
-  if (arithmeticOps.has(expr.operator)) {
-    const leftResolved = resolveType(leftType, state.env.classes);
-    const rightResolved = resolveType(rightType, state.env.classes);
-
-    const checkOperand = (resolved: LuauType, original: LuauType, range: typeof expr.left.range): void => {
-      if (isNumericCompatible(resolved) === false)
-        addDiagnostic(
-          state,
-          `Operator '${expr.operator}' cannot be applied to type '${typeToString(original)}'`,
-          range,
-          'error',
-          'E011',
-        );
-      else if (isDefinitelyNumeric(resolved) === false && state.env.mode !== 'nonstrict')
-        addDiagnostic(
-          state,
-          `Operator '${expr.operator}' cannot be applied to type '${typeToString(original)}'`,
-          range,
-          'error',
-          'E011',
-        );
-    };
-
-    checkOperand(leftResolved, leftType, expr.left.range);
-    checkOperand(rightResolved, rightType, expr.right.range);
-
-    const leftMathType = getMathType(leftResolved);
-    if (leftMathType !== undefined) return leftMathType;
-
-    const rightMathType = getMathType(rightResolved);
-    if (rightMathType !== undefined) return rightMathType;
-
-    return NumberType;
-  }
-
-  if (comparisonOps.has(expr.operator)) return BooleanType;
-
   switch (expr.operator) {
-    case '..':
-      return StringType;
+    case '+':
+    case '-':
+    case '*':
+    case '/':
+    case '//':
+    case '%':
+    case '^': {
+      checkNumericOperand(state, expr.operator, leftType, expr.left.range);
+      checkNumericOperand(state, expr.operator, rightType, expr.right.range);
 
+      if (leftType.kind !== 'Primitive' && leftType.kind !== 'Literal') {
+        const leftMathType = getMathType(resolveType(leftType, state.env.classes));
+        if (leftMathType !== undefined) return leftMathType;
+      }
+
+      if (rightType.kind !== 'Primitive' && rightType.kind !== 'Literal') {
+        const rightMathType = getMathType(resolveType(rightType, state.env.classes));
+        if (rightMathType !== undefined) return rightMathType;
+      }
+
+      return NumberType;
+    }
+
+    case '<':
+    case '<=':
+    case '>':
+    case '>=':
     case '==':
     case '~=':
       return BooleanType;
+
+    case '..':
+      return StringType;
 
     case 'and':
       if (selectByTruthiness(leftType, true).kind === 'Never') return leftType;
@@ -1321,9 +1899,8 @@ const inferCallExpression = (state: CheckerState, expr: CallExpression): LuauTyp
 
   if (calleeType.kind === 'Error') return calleeType;
 
-  if (state.env.mode === 'strict')
+  if (state.env.mode === 'strict' && shouldReportDiagnostic(state, expr.callee.range))
     addDiagnostic(state, `Type '${typeToString(calleeType)}' is not callable`, expr.callee.range, 'error', 'E007');
-
   return createErrorType('not callable');
 };
 
@@ -1354,7 +1931,7 @@ const extractRequirePath = (expr: Expression): string[] | undefined => {
 const inferRequireCall = (state: CheckerState, expr: CallExpression): RequiredModule | undefined => {
   if (state.requireResolver === undefined) return undefined;
   if (expr.callee.kind !== 'Identifier' || expr.callee.name !== 'require') return undefined;
-  if (lookupSymbol(state.env, 'require')?.kind !== 'Global') return undefined;
+  if (lookupStateSymbol(state, 'require')?.kind !== 'Global') return undefined;
 
   const firstArg = expr.args[0];
   if (firstArg === undefined) return undefined;
@@ -1472,9 +2049,9 @@ const inferMethodCallExpression = (state: CheckerState, expr: MethodCallExpressi
   const specialReturnType = inferSpecialMethodReturnType(state, objectType, expr.method.name, expr.args);
   if (specialReturnType !== undefined) return specialReturnType;
 
-  if (objectType.kind === 'Union') {
-    const nonNilTypes = objectType.types.filter(t => t.kind !== 'Primitive' || t.name !== 'nil');
-    for (const memberType of nonNilTypes) {
+  if (objectType.kind === 'Union')
+    for (const memberType of objectType.types) {
+      if (memberType.kind === 'Primitive' && memberType.name === 'nil') continue;
       const resolved = resolveType(memberType, state.env.classes);
       if (resolved.kind === 'Class') {
         const method = lookupClassMethod(resolved, expr.method.name);
@@ -1498,7 +2075,6 @@ const inferMethodCallExpression = (state: CheckerState, expr: MethodCallExpressi
           return resolveType(prop.type.returnType, state.env.classes);
       }
     }
-  }
 
   if (objectType.kind === 'Class') {
     const method = lookupClassMethod(objectType, expr.method.name);
@@ -1539,7 +2115,7 @@ const inferMethodCallExpression = (state: CheckerState, expr: MethodCallExpressi
   if (objectType.kind === 'Error') return objectType;
 
   if (objectType.kind === 'Primitive' && objectType.name === 'string') {
-    const stringLib = lookupSymbol(state.env, 'string');
+    const stringLib = lookupStateSymbol(state, 'string');
     if (stringLib !== undefined && stringLib.type.kind === 'Table') {
       const method = stringLib.type.properties.get(expr.method.name);
       if (method !== undefined && method.type.kind === 'Function')
@@ -1548,7 +2124,7 @@ const inferMethodCallExpression = (state: CheckerState, expr: MethodCallExpressi
   }
 
   if (objectType.kind === 'Literal' && objectType.baseType === 'string') {
-    const stringLib = lookupSymbol(state.env, 'string');
+    const stringLib = lookupStateSymbol(state, 'string');
     if (stringLib !== undefined && stringLib.type.kind === 'Table') {
       const method = stringLib.type.properties.get(expr.method.name);
       if (method !== undefined && method.type.kind === 'Function')
@@ -1578,7 +2154,7 @@ const inferMethodCallExpression = (state: CheckerState, expr: MethodCallExpressi
     return AnyType;
   }
 
-  if (state.env.mode === 'strict')
+  if (state.env.mode === 'strict' && shouldReportDiagnostic(state, expr.method.range))
     addDiagnostic(
       state,
       `Method '${expr.method.name}' does not exist on type '${typeToString(objectType)}'`,
@@ -1586,7 +2162,6 @@ const inferMethodCallExpression = (state: CheckerState, expr: MethodCallExpressi
       'error',
       'E008',
     );
-
   return createErrorType(`method '${expr.method.name}' not found`);
 };
 
@@ -1678,15 +2253,15 @@ const inferMemberExpression = (state: CheckerState, expr: MemberExpression): Lua
       return method.func;
     }
 
-    const getSuperclass = (className: string): string | undefined => {
-      const classType = state.env.classes.get(className);
-      return classType?.superclass?.name;
-    };
-    const commonChildType = getCommonChildType(objectType.name, expr.property.name, getSuperclass);
-    if (commonChildType !== undefined) {
-      const childClass = state.env.classes.get(commonChildType);
-      if (childClass !== undefined) return childClass;
-      return { 'kind': 'TypeReference', 'name': commonChildType };
+    let currentClass: ClassType | undefined = objectType;
+    while (currentClass !== undefined) {
+      const commonChildType = COMMON_CHILDREN.get(currentClass.name)?.get(expr.property.name);
+      if (commonChildType !== undefined) {
+        const childClass = state.env.classes.get(commonChildType);
+        if (childClass !== undefined) return childClass;
+        return { 'kind': 'TypeReference', 'name': commonChildType };
+      }
+      currentClass = currentClass.superclass;
     }
 
     if (isInstanceDerived(objectType)) {
@@ -1694,16 +2269,10 @@ const inferMemberExpression = (state: CheckerState, expr: MemberExpression): Lua
       if (instanceClass !== undefined) return instanceClass;
       return AnyType;
     }
-  }
 
-  if (objectType.kind === 'Any') return AnyType;
-
-  if (objectType.kind === 'Error') return objectType;
-
-  const lowercaseName = expr.property.name.toLowerCase();
-  const correction = propertyCorrections.get(lowercaseName);
-  if (correction !== undefined && expr.property.name !== correction.correct)
-    if (objectType.kind === 'Class') {
+    const lowercaseName = expr.property.name.toLowerCase();
+    const correction = propertyCorrections.get(lowercaseName);
+    if (correction !== undefined && expr.property.name !== correction.correct) {
       const correctProp = lookupClassProperty(objectType, correction.correct);
       const correctMethod = lookupClassMethod(objectType, correction.correct);
       if (correctProp !== undefined || correctMethod !== undefined) {
@@ -1712,8 +2281,13 @@ const inferMemberExpression = (state: CheckerState, expr: MemberExpression): Lua
         if (correctMethod !== undefined) return correctMethod.func;
       }
     }
+  }
 
-  if (state.env.mode === 'strict')
+  if (objectType.kind === 'Any') return AnyType;
+
+  if (objectType.kind === 'Error') return objectType;
+
+  if (state.env.mode === 'strict' && shouldReportDiagnostic(state, expr.property.range))
     addDiagnostic(
       state,
       `Property '${expr.property.name}' does not exist on type '${typeToString(objectType)}'`,
@@ -1721,7 +2295,6 @@ const inferMemberExpression = (state: CheckerState, expr: MemberExpression): Lua
       'error',
       'E009',
     );
-
   return createErrorType(`property '${expr.property.name}' not found`);
 };
 
@@ -1739,15 +2312,16 @@ const inferIfExpression = (
   const thenType = inferExpression(state, expr.thenExpr);
 
   let resultType = thenType;
+  const ctx = getCovariantContext(state.env.mode);
 
   for (const clause of expr.elseifExprs) {
     inferExpression(state, clause.condition);
     const clauseType = inferExpression(state, clause.thenExpr);
-    resultType = commonType(resultType, clauseType, { 'mode': state.env.mode, 'variance': 'covariant' });
+    resultType = commonType(resultType, clauseType, ctx);
   }
 
   const elseType = inferExpression(state, expr.elseExpr);
-  return commonType(resultType, elseType, { 'mode': state.env.mode, 'variance': 'covariant' });
+  return commonType(resultType, elseType, ctx);
 };
 
 const resolveTypeAnnotation = (state: CheckerState, annotation: TypeAnnotation): LuauType => {
@@ -1833,7 +2407,7 @@ const resolveTypeReference = (
   },
 ): LuauType => {
   if (ref.module !== undefined) {
-    const binding = lookupSymbol(state.env, ref.module);
+    const binding = lookupStateSymbol(state, ref.module);
     const exported = binding === undefined ? undefined : state.modules?.get(binding)?.getExportedTypes()?.get(ref.name);
     if (exported !== undefined) return exported;
     if (ref.module === 'Enum') {
@@ -1868,7 +2442,7 @@ const resolveTypeReference = (
       return NeverType;
   }
 
-  const alias = lookupTypeAlias(state.env, ref.name);
+  const alias = lookupStateTypeAlias(state, ref.name);
   if (alias !== undefined) return alias;
 
   const classType = state.env.classes.get(ref.name);

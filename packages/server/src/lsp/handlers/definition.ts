@@ -1,7 +1,9 @@
+import { getWordRangeAtPosition } from '@utils/position';
+
 import type { Chunk, Statement } from '@typings/ast';
 import type { SymbolLocation } from '@typings/handlers';
 import type { DocumentManager } from '@typings/lsp';
-import type { Connection, DefinitionParams, Location, Position } from 'vscode-languageserver';
+import type { Connection, DefinitionParams, Location } from 'vscode-languageserver';
 
 /**
  * Collects all variable and function declarations in the AST grouped by name.
@@ -90,21 +92,6 @@ export const collectDeclarations = (chunk: Chunk): Map<string, SymbolLocation[]>
   return declarations;
 };
 
-const getWordAtPosition = (content: string, position: Position): string | undefined => {
-  const lines = content.split('\n');
-  const line = lines[position.line];
-  if (line === undefined) return undefined;
-
-  let start = position.character;
-  let end = position.character;
-
-  while (start > 0 && /\w/.test(line[start - 1] ?? '')) start--;
-  while (end < line.length && /\w/.test(line[end] ?? '')) end++;
-
-  if (start === end) return undefined;
-  return line.slice(start, end);
-};
-
 /**
  * Finds the most relevant declaration for a symbol at a given usage line.
  * @param declarations - The map of declarations collected from the AST.
@@ -132,7 +119,7 @@ export const setupDefinitionHandler = (connection: Connection, documentManager: 
     const document = documentManager.getDocument(params.textDocument.uri);
     if (document === undefined || document.ast === undefined) return null;
 
-    const word = getWordAtPosition(document.content, params.position);
+    const word = getWordRangeAtPosition(document.content, params.position.line, params.position.character)?.word;
     if (word === undefined) return null;
 
     const declarations = collectDeclarations(document.ast);

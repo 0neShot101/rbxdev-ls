@@ -1,6 +1,7 @@
-import { AnyType, StringType, createFunctionType, createTableType } from '@analyzer/values';
+import { AnyType, StringType, createFunctionType, createLazyTableType } from '@analyzer/values';
+import { once } from '@utils/once';
 
-import type { LuauType } from '@typings/types';
+import type { ClassProperty, LuauType, PropertyType } from '@typings/types';
 
 const GAME_SERVICES: ReadonlyArray<string> = [
   'Players',
@@ -82,24 +83,32 @@ export const installRoots = (
 ): void => {
   const dataModel = classes.get('DataModel');
   if (dataModel !== undefined && dataModel.kind === 'Class') {
-    const gameProperties = new Map(dataModel.properties);
+    const buildProperties = once(() => {
+      const gameProperties = new Map<string, ClassProperty>(dataModel.properties);
 
-    for (const serviceName of GAME_SERVICES) {
-      const serviceClass = classes.get(serviceName);
-      if (serviceClass !== undefined)
-        gameProperties.set(serviceName, {
-          'type': serviceClass,
-          'readonly': true,
-          'security': 'None',
-        });
-    }
+      for (const serviceName of GAME_SERVICES) {
+        const serviceClass = classes.get(serviceName);
+        if (serviceClass !== undefined)
+          gameProperties.set(serviceName, {
+            'type': serviceClass,
+            'readonly': true,
+            'security': 'None',
+          });
+      }
+
+      return gameProperties;
+    });
 
     const gameType: LuauType = {
       'kind': 'Class',
       'name': 'DataModel',
       'superclass': dataModel.superclass,
-      'properties': gameProperties,
-      'methods': dataModel.methods,
+      get 'properties'() {
+        return buildProperties();
+      },
+      get 'methods'() {
+        return dataModel.methods;
+      },
       'events': dataModel.events,
       'tags': dataModel.tags,
     };
@@ -121,39 +130,40 @@ export const installRoots = (
   else
     globals.set(
       'Instance',
-      createTableType(
-        new Map([
-          [
-            'new',
-            {
-              'type': createFunctionType(
-                [
-                  { 'name': 'className', 'type': StringType, 'optional': false },
-                  { 'name': 'parent', 'type': instanceClass, 'optional': true },
-                ],
-                instanceClass,
-                {
-                  'description':
-                    'Creates a new Instance of the given class name, optionally parented to the given parent.',
-                },
-              ),
-              'readonly': true,
-              'optional': false,
-            },
-          ],
-          [
-            'fromExisting',
-            {
-              'type': createFunctionType(
-                [{ 'name': 'instance', 'type': instanceClass, 'optional': false }],
-                instanceClass,
-                { 'description': 'Creates a copy of an existing Instance and all of its descendants.' },
-              ),
-              'readonly': true,
-              'optional': false,
-            },
-          ],
-        ]),
+      createLazyTableType(
+        () =>
+          new Map([
+            [
+              'new',
+              {
+                'type': createFunctionType(
+                  [
+                    { 'name': 'className', 'type': StringType, 'optional': false },
+                    { 'name': 'parent', 'type': instanceClass, 'optional': true },
+                  ],
+                  instanceClass,
+                  {
+                    'description':
+                      'Creates a new Instance of the given class name, optionally parented to the given parent.',
+                  },
+                ),
+                'readonly': true,
+                'optional': false,
+              },
+            ],
+            [
+              'fromExisting',
+              {
+                'type': createFunctionType(
+                  [{ 'name': 'instance', 'type': instanceClass, 'optional': false }],
+                  instanceClass,
+                  { 'description': 'Creates a copy of an existing Instance and all of its descendants.' },
+                ),
+                'readonly': true,
+                'optional': false,
+              },
+            ],
+          ]),
       ),
     );
 
@@ -187,10 +197,14 @@ export const installRoots = (
   }
 
   if (enums.size === 0) globals.set('Enum', AnyType);
-  else {
-    const enumNamespace = new Map<string, { type: LuauType; readonly: boolean; optional: boolean }>();
-    for (const [name, enumType] of enums)
-      enumNamespace.set(name, { 'type': enumType, 'readonly': true, 'optional': false });
-    globals.set('Enum', createTableType(enumNamespace));
-  }
+  else
+    globals.set(
+      'Enum',
+      createLazyTableType(() => {
+        const enumNamespace = new Map<string, PropertyType>();
+        for (const [name, enumType] of enums)
+          enumNamespace.set(name, { 'type': enumType, 'readonly': true, 'optional': false });
+        return enumNamespace;
+      }),
+    );
 };

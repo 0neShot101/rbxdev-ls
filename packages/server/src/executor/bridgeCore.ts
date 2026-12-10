@@ -27,6 +27,7 @@ import type {
 } from '@typings/bridge';
 import type { ClientCapabilities, ClientType } from '@typings/clientType';
 import type {
+  ClientMessage,
   CreateInstanceMessage,
   GameTreeNode,
   JsonValue,
@@ -43,9 +44,9 @@ import type {
 import type { Mutable } from '@typings/types';
 
 const MAX_REMOTE_SPY_BUFFER = 500;
-
+const REMOTE_SPY_COMPACT_THRESHOLD = 250;
 const REMOTE_SPY_REQUEST_TIMEOUT_MS = 2000;
-
+let nextRequestId = 0;
 const TIMED_OUT: BridgeResult = { 'success': false, 'error': 'Request timed out' };
 
 const isText = (value: JsonValue): value is string => typeof value === 'string';
@@ -112,6 +113,9 @@ export const createBridgeCore = (
   const logCallbacks: Array<(log: LogEntry) => void> = [];
   const remoteSpyCallbacks: Array<(call: RemoteSpyCall) => void> = [];
   const remoteSpyCallsBuffer: RemoteSpyCall[] = [];
+  const remoteSpyCallIndices = new Map<string, number>();
+  let remoteSpyHead = 0;
+  let cachedRemoteSpyCalls: ReadonlyArray<RemoteSpyCall> | undefined;
 
   const {
     'model': liveGameModel,
@@ -120,7 +124,7 @@ export const createBridgeCore = (
     setConnected,
   } = createLiveGameModel();
 
-  const generateId = (): string => Math.random().toString(36).slice(2, 10);
+  const generateId = (): string => (++nextRequestId).toString(36);
 
   const setStatus = (newStatus: BridgeStatus): void => {
     if (status === newStatus) return;
@@ -187,10 +191,7 @@ export const createBridgeCore = (
     if (message.source !== undefined) requestedSpySource = message.source;
   };
 
-  const handleMessage = (data: string): void => {
-    const message = parseClientMessage(data);
-    if (message === undefined) return log('[bridge] Received invalid message');
-
+  const handleParsedMessage = (message: ClientMessage): void => {
     switch (message.type) {
       case 'connected': {
         const reloadSpy = handshakes > 0 && status === 'connected';
@@ -371,13 +372,31 @@ export const createBridgeCore = (
         break;
 
       case 'remoteSpy': {
-        const index =
-          message.call.id === undefined ? -1 : remoteSpyCallsBuffer.findIndex(call => call.id === message.call.id);
+        const callId = message.call.id;
+        const existingIndex = callId === undefined ? undefined : remoteSpyCallIndices.get(callId);
 
-        if (index >= 0) remoteSpyCallsBuffer[index] = message.call;
-        else if (message.call.returnStatus !== 'returned' && message.call.returnStatus !== 'unavailable') {
+        if (existingIndex !== undefined && existingIndex >= remoteSpyHead) {
+          remoteSpyCallsBuffer[existingIndex] = message.call;
+          cachedRemoteSpyCalls = undefined;
+        } else if (message.call.returnStatus !== 'returned' && message.call.returnStatus !== 'unavailable') {
+          const newIndex = remoteSpyCallsBuffer.length;
           remoteSpyCallsBuffer.push(message.call);
-          if (remoteSpyCallsBuffer.length > MAX_REMOTE_SPY_BUFFER) remoteSpyCallsBuffer.shift();
+          if (callId !== undefined) remoteSpyCallIndices.set(callId, newIndex);
+          if (remoteSpyCallsBuffer.length - remoteSpyHead > MAX_REMOTE_SPY_BUFFER) {
+            const evicted = remoteSpyCallsBuffer[remoteSpyHead];
+            if (evicted?.id !== undefined) remoteSpyCallIndices.delete(evicted.id);
+            remoteSpyHead++;
+            if (remoteSpyHead >= REMOTE_SPY_COMPACT_THRESHOLD) {
+              remoteSpyCallsBuffer.splice(0, remoteSpyHead);
+              remoteSpyHead = 0;
+              remoteSpyCallIndices.clear();
+              for (let i = 0; i < remoteSpyCallsBuffer.length; i++) {
+                const id = remoteSpyCallsBuffer[i]?.id;
+                if (id !== undefined) remoteSpyCallIndices.set(id, i);
+              }
+            }
+          }
+          cachedRemoteSpyCalls = undefined;
         }
 
         /** A completion whose call was evicted is not buffered again, but subscribers may still hold the row. */
@@ -385,6 +404,12 @@ export const createBridgeCore = (
         break;
       }
     }
+  };
+
+  const handleMessage = (data: string): void => {
+    const message = parseClientMessage(data);
+    if (message === undefined) return log('[bridge] Received invalid message');
+    handleParsedMessage(message);
   };
 
   const rejectAllPending = (reason: string): void => {
@@ -594,6 +619,7 @@ export const createBridgeCore = (
   return {
     liveGameModel,
     handleMessage,
+    handleParsedMessage,
     observeForwardedRequest,
     setStatus,
     'setConnected': (connected: boolean) => setConnected(connected),
@@ -613,7 +639,10 @@ export const createBridgeCore = (
     'getClientCapabilities': () => clientCapabilities,
     'getStatus': () => status,
     'getRemoteSpyEnabled': () => remoteSpyEnabled,
-    'getRemoteSpyCalls': () => remoteSpyCallsBuffer,
+    'getRemoteSpyCalls': (): ReadonlyArray<RemoteSpyCall> => {
+      cachedRemoteSpyCalls ??= remoteSpyHead === 0 ? remoteSpyCallsBuffer : remoteSpyCallsBuffer.slice(remoteSpyHead);
+      return cachedRemoteSpyCalls;
+    },
     rejectAllPending,
     execute,
     requestGameTree,

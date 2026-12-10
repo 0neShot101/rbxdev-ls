@@ -1,11 +1,11 @@
 import { walk } from '@parser/visitor';
+import { getWordRangeAtPosition } from '@utils/position';
 
 import type { Chunk, Identifier } from '@typings/ast';
 import type { ReferenceLocation } from '@typings/handlers';
 import type { DocumentManager } from '@typings/lsp';
 import type {
   Connection,
-  Position,
   PrepareRenameParams,
   Range,
   RenameParams,
@@ -124,24 +124,6 @@ export const collectRenameReferences = (chunk: Chunk): Map<string, ReferenceLoca
   return references;
 };
 
-const getWordAtPosition = (
-  content: string,
-  position: Position,
-): { word: string; start: number; end: number } | undefined => {
-  const lines = content.split('\n');
-  const line = lines[position.line];
-  if (line === undefined) return undefined;
-
-  let start = position.character;
-  let end = position.character;
-
-  while (start > 0 && /\w/.test(line[start - 1] ?? '')) start--;
-  while (end < line.length && /\w/.test(line[end] ?? '')) end++;
-
-  if (start === end) return undefined;
-  return { 'word': line.slice(start, end), start, end };
-};
-
 /**
  * Validates whether a string is a legal Luau identifier (not a keyword and valid characters).
  * @param name - The proposed identifier name.
@@ -188,7 +170,7 @@ export const setupRenameHandler = (connection: Connection, documentManager: Docu
     const document = documentManager.getDocument(params.textDocument.uri);
     if (document === undefined || document.ast === undefined) return null;
 
-    const wordInfo = getWordAtPosition(document.content, params.position);
+    const wordInfo = getWordRangeAtPosition(document.content, params.position.line, params.position.character);
     if (wordInfo === undefined) return null;
 
     if (BUILTIN_GLOBALS.has(wordInfo.word)) return null;
@@ -206,7 +188,7 @@ export const setupRenameHandler = (connection: Connection, documentManager: Docu
     const document = documentManager.getDocument(params.textDocument.uri);
     if (document === undefined || document.ast === undefined) return null;
 
-    const wordInfo = getWordAtPosition(document.content, params.position);
+    const wordInfo = getWordRangeAtPosition(document.content, params.position.line, params.position.character);
     if (wordInfo === undefined) return null;
 
     if (isValidIdentifier(params.newName) === false) return null;

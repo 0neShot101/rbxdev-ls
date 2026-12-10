@@ -325,23 +325,28 @@ return (function(oldRequire, ...)
             return nil
           end
 
-          local node     = { name = instance.Name, className = instance.ClassName }
-          local children = instance:GetChildren()
+          local node = { name = instance.Name, className = instance.ClassName }
 
-          if depth == 1 and #children > 0 then
-            node.hasChildren = true
+          if depth == 1 then
+            if instance:FindFirstChildWhichIsA('Instance') ~= nil then
+              node.hasChildren = true
+            end
             return node
           end
 
-          if #children > 0 then
+          local children = instance:GetChildren()
+          local numChildren = #children
+          if numChildren > 0 then
             local serialized = {}
-            for _, child in ipairs(children) do
-              local childNode = serializeInstance(child, depth - 1)
+            local count      = 0
+            for i = 1, numChildren do
+              local childNode = serializeInstance(children[i], depth - 1)
               if childNode ~= nil then
-                table.insert(serialized, childNode)
+                count = count + 1
+                serialized[count] = childNode
               end
             end
-            if #serialized > 0 then
+            if count > 0 then
               node.children = serialized
             end
           end
@@ -1092,6 +1097,9 @@ return (function(oldRequire, ...)
           local original
           local capture = createCapture(logRemoteCall)
           local proxy = wrapProxy(function(...)
+            if not state.remoteSpyEnabled then
+              return original(...)
+            end
             local method = getNamecallMethodSafe()
             local onReturn
             if method == 'FireServer' or method == 'InvokeServer' then
@@ -1318,30 +1326,42 @@ return (function(oldRequire, ...)
                 state.spyCleanup()
                 rememberCleanup(nil)
               end
+              local lastRawFilter = nil
+              local lowerFilter   = ''
               local logRemoteCall = function(self, method, className, blocked, remoteName, remotePath, origin, ...)
+                if not state.remoteSpyEnabled or not state.connected then
+                  return nil
+                end
+                local rawFilter = state.remoteSpyFilter
+                if blocked ~= true and rawFilter ~= '' then
+                  if rawFilter ~= lastRawFilter then
+                    lastRawFilter = rawFilter
+                    lowerFilter   = rawFilter:lower()
+                  end
+                  if remoteName:lower():find(lowerFilter) == nil then
+                    return nil
+                  end
+                end
+
                 local args    = { ... }
                 local numArgs = select('#', ...)
                 local ok, onReturn = pcall(function()
-                  if not state.remoteSpyEnabled or not state.connected then
-                    return
-                  end
-                  if
-                    blocked ~= true
-                    and state.remoteSpyFilter ~= ''
-                    and remoteName:lower():find(state.remoteSpyFilter:lower()) == nil
-                  then
-                    return
-                  end
-
                   nextCall = nextCall + 1
+                  local arguments, code
+                  if protocol.formatRemoteCall ~= nil then
+                    arguments, code = protocol.formatRemoteCall(self, method, unpack(args, 1, numArgs))
+                  else
+                    arguments = protocol.serializeArguments(unpack(args, 1, numArgs))
+                    code      = protocol.generateRemoteCode(self, method, unpack(args, 1, numArgs))
+                  end
                   local call = {
                     id = tostring(state.BRIDGE_ID or 'spy') .. ':' .. tostring(nextCall),
                     remoteName = remoteName,
                     remotePath = remotePath,
                     remoteType = className,
                     method = method,
-                    arguments = protocol.serializeArguments(unpack(args, 1, numArgs)),
-                    code = protocol.generateRemoteCode(self, method, unpack(args, 1, numArgs)),
+                    arguments = arguments,
+                    code = code,
                     timestamp = os.time(),
                     source = origin,
                     _blocked = blocked == true,
@@ -2010,14 +2030,33 @@ return (function(oldRequire, ...)
           return instance
         end
 
+        local reverseArray = function(list, count)
+          local i = 1
+          local j = count
+          while i < j do
+            list[i], list[j] = list[j], list[i]
+            i = i + 1
+            j = j - 1
+          end
+          return list
+        end
+
+        local serviceClassCache = {}
+
+        local readProperty = function(instance, propName)
+          return instance[propName]
+        end
+
         M.getInstancePath = function(instance)
           local path    = {}
+          local count   = 0
           local current = instance
           while current ~= nil and current ~= game do
-            table.insert(path, 1, current.Name)
+            count = count + 1
+            path[count] = current.Name
             current = current.Parent
           end
-          return path
+          return reverseArray(path, count)
         end
 
         M.instanceToPath = function(instance)
@@ -2029,9 +2068,11 @@ return (function(oldRequire, ...)
           end
 
           local parts   = {}
+          local count   = 0
           local current = instance
           while current ~= nil and current ~= game do
-            table.insert(parts, 1, current)
+            count = count + 1
+            parts[count] = current
             current = current.Parent
           end
 
@@ -2039,25 +2080,34 @@ return (function(oldRequire, ...)
             return 'nil --[[' .. instance.Name .. ' (nil parent)]]'
           end
 
-          local out = ''
-          for i, part in ipairs(parts) do
+          reverseArray(parts, count)
+          local segments = {}
+          for i = 1, count do
+            local part = parts[i]
+            local name = part.Name
             if i == 1 then
-              local ok, service = pcall(game.FindService, game, part.ClassName)
-              if ok and service ~= nil then
-                out = part.ClassName == 'Workspace' and 'workspace' or ('game:GetService("' .. part.ClassName .. '")')
-              elseif part.Name:match('^[%a_][%w_]*$') then
-                out = 'game.' .. part.Name
-              else
-                out = 'game:FindFirstChild("' .. part.Name:gsub('\\', '\\\\'):gsub('"', '\\"') .. '")'
+              local className = part.ClassName
+              local isService = serviceClassCache[className]
+              if isService == nil then
+                local ok, service = pcall(game.FindService, game, className)
+                isService = ok and service ~= nil
+                serviceClassCache[className] = isService
               end
-            elseif part.Name:match('^[%a_][%w_]*$') then
-              out = out .. '.' .. part.Name
+              if isService then
+                segments[1] = className == 'Workspace' and 'workspace' or ('game:GetService("' .. className .. '")')
+              elseif name:match('^[%a_][%w_]*$') then
+                segments[1] = 'game.' .. name
+              else
+                segments[1] = 'game:FindFirstChild("' .. name:gsub('\\', '\\\\'):gsub('"', '\\"') .. '")'
+              end
+            elseif name:match('^[%a_][%w_]*$') then
+              segments[i] = '.' .. name
             else
-              out = out .. ':FindFirstChild("' .. part.Name:gsub('\\', '\\\\'):gsub('"', '\\"') .. '")'
+              segments[i] = ':FindFirstChild("' .. name:gsub('\\', '\\\\'):gsub('"', '\\"') .. '")'
             end
           end
 
-          return out
+          return table.concat(segments)
         end
 
         M.send = function(data)
@@ -2415,12 +2465,12 @@ return (function(oldRequire, ...)
         M.getInstanceProperties = function(instance, requestedProps, config)
           local props      = {}
           local propsToGet = requestedProps or M.getDefaultProperties(instance.ClassName, config)
+          local n          = 0
           for _, propName in ipairs(propsToGet) do
-            local ok, value = pcall(function()
-              return instance[propName]
-            end)
+            local ok, value = pcall(readProperty, instance, propName)
             if ok then
-              table.insert(props, M.serializePropertyValue(propName, value))
+              n = n + 1
+              props[n] = M.serializePropertyValue(propName, value)
             end
           end
           return props
@@ -2465,6 +2515,40 @@ return (function(oldRequire, ...)
           return table.concat(parts, ', ')
         end
 
+        M.formatRemoteCall = function(remote, method, ...)
+          local numArgs    = select('#', ...)
+          local remotePath = M.instanceToPath(remote)
+
+          if numArgs == 0 then
+            return '', remotePath .. ':' .. method .. '()'
+          end
+
+          local args           = { ... }
+          local argParts       = {}
+          local codeParts      = {}
+          local hasComplexArgs = false
+          for i = 1, numArgs do
+            local value = args[i]
+            local t = typeof(value)
+            if t == 'table' or t == 'CFrame' or t == 'NumberSequence' or t == 'ColorSequence' or t == 'TweenInfo' then
+              hasComplexArgs = true
+            end
+            local argSerialized = M.valueToLua(value)
+            argParts[i] = argSerialized
+            codeParts[i] = t == 'table' and M.valueToLua(value, 1) or argSerialized
+          end
+
+          local arguments = table.concat(argParts, ', ')
+          if not hasComplexArgs and numArgs <= 5 then
+            return arguments, remotePath .. ':' .. method .. '(' .. arguments .. ')'
+          end
+
+          local indented = {}
+          for i = 1, numArgs do
+            indented[i] = '    ' .. codeParts[i]
+          end
+          return arguments, remotePath .. ':' .. method .. '(\n' .. table.concat(indented, ',\n') .. '\n)'
+        end
         M.rebuildRemoteSpyBlockMaps = function(blocks)
           state.remoteSpyBlockedNames = {}
           state.remoteSpyBlockedPaths = {}
@@ -2493,11 +2577,12 @@ return (function(oldRequire, ...)
           if typeof(remote) ~= 'Instance' then
             return false, '', {}
           end
-          local remotePath       = M.getInstancePath(remote)
-          local remotePathString = table.concat(remotePath, '.')
-          local remoteName       = remote.Name
-          local blocked          = state.remoteSpyBlockedNames[remoteName] == true
-            or state.remoteSpyBlockedPaths[remotePathString] == true
+          local remotePath = M.getInstancePath(remote)
+          local remoteName = remote.Name
+          local blocked    = state.remoteSpyBlockedNames[remoteName] == true
+          if not blocked and next(state.remoteSpyBlockedPaths) ~= nil then
+            blocked = state.remoteSpyBlockedPaths[table.concat(remotePath, '.')] == true
+          end
           return blocked, remoteName, remotePath
         end
 

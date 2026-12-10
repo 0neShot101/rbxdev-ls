@@ -81,3 +81,49 @@ export const positionToOffset = (text: string, position: Position): number => {
 
   return offset;
 };
+
+const isWordCharCode = (code: number): boolean =>
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95;
+
+/** Returns the text of the given 0-based line without splitting the entire document. */
+export const getLineAt = (text: string, line: number): string | undefined => {
+  if (line < 0) return undefined;
+  let start = 0;
+  for (let i = 0; i < line; i++) {
+    const nl = text.indexOf('\n', start);
+    if (nl === -1) return undefined;
+    start = nl + 1;
+  }
+  const end = text.indexOf('\n', start);
+  return text.slice(start, end === -1 ? text.length : end);
+};
+
+/** Returns the UTF-16 offset where the given 0-based line begins. */
+export const getLineStartOffset = (text: string, line: number): number => {
+  let start = 0;
+  for (let i = 0; i < line; i++) {
+    const nl = text.indexOf('\n', start);
+    if (nl === -1) return text.length;
+    start = nl + 1;
+  }
+  return start;
+};
+
+/** Extracts the word and column bounds at a 0-based line and character position. */
+export const getWordRangeAtPosition = (
+  content: string,
+  line: number,
+  character: number,
+): { word: string; start: number; end: number } | undefined => {
+  const lineContent = getLineAt(content, line);
+  if (lineContent === undefined) return undefined;
+
+  let start = character;
+  let end = character;
+
+  while (start > 0 && isWordCharCode(lineContent.charCodeAt(start - 1))) start--;
+  while (end < lineContent.length && isWordCharCode(lineContent.charCodeAt(end))) end++;
+
+  if (start === end) return undefined;
+  return { 'word': lineContent.slice(start, end), start, end };
+};

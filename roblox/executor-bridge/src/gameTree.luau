@@ -16,23 +16,28 @@ serializeInstance = function(instance, depth)
     return nil
   end
 
-  local node     = { name = instance.Name, className = instance.ClassName }
-  local children = instance:GetChildren()
+  local node = { name = instance.Name, className = instance.ClassName }
 
-  if depth == 1 and #children > 0 then
-    node.hasChildren = true
+  if depth == 1 then
+    if instance:FindFirstChildWhichIsA('Instance') ~= nil then
+      node.hasChildren = true
+    end
     return node
   end
 
-  if #children > 0 then
+  local children = instance:GetChildren()
+  local numChildren = #children
+  if numChildren > 0 then
     local serialized = {}
-    for _, child in ipairs(children) do
-      local childNode = serializeInstance(child, depth - 1)
+    local count      = 0
+    for i = 1, numChildren do
+      local childNode = serializeInstance(children[i], depth - 1)
       if childNode ~= nil then
-        table.insert(serialized, childNode)
+        count = count + 1
+        serialized[count] = childNode
       end
     end
-    if #serialized > 0 then
+    if count > 0 then
       node.children = serialized
     end
   end

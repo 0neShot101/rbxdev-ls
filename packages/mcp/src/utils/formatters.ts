@@ -2,6 +2,25 @@ import type { GameTreeNode, LogEntry } from 'rbxdev-server';
 
 import type { SerializedGameTreeNode } from '@mcp/types/tools';
 
+const INDENT_CACHE = new Map<number, string>();
+
+const getIndent = (depth: number): string => {
+  let prefix = INDENT_CACHE.get(depth);
+  if (prefix === undefined) {
+    prefix = '  '.repeat(depth);
+    INDENT_CACHE.set(depth, prefix);
+  }
+  return prefix;
+};
+
+const appendGameTreeLines = (node: GameTreeNode, indent: number, lines: string[]): void => {
+  const suffix = node.hasChildren === true && (node.children === undefined || node.children.length === 0) ? ' [+]' : '';
+  lines.push(`${getIndent(indent)}${node.name} (${node.className})${suffix}`);
+
+  if (node.children !== undefined && node.children.length > 0)
+    for (const child of node.children) appendGameTreeLines(child, indent + 1, lines);
+};
+
 /**
  * Formats a game tree node as an indented human-readable text tree.
  * @param node - The game tree node to format.
@@ -9,17 +28,9 @@ import type { SerializedGameTreeNode } from '@mcp/types/tools';
  * @returns A multi-line string representing the node and its children.
  */
 export const formatGameTreeNode = (node: GameTreeNode, indent: number = 0): string => {
-  const prefix = '  '.repeat(indent);
-  let result = `${prefix}${node.name} (${node.className})`;
-
-  if (node.hasChildren === true && (node.children === undefined || node.children.length === 0)) result += ' [+]';
-
-  if (node.children !== undefined && node.children.length > 0) {
-    result += '\n';
-    result += node.children.map(child => formatGameTreeNode(child, indent + 1)).join('\n');
-  }
-
-  return result;
+  const lines: string[] = [];
+  appendGameTreeLines(node, indent, lines);
+  return lines.join('\n');
 };
 
 /**
@@ -51,6 +62,6 @@ export const formatLogEntry = (entry: LogEntry): string => {
  */
 export const formatServicesTree = (services: ReadonlyMap<string, GameTreeNode>): string => {
   const lines: string[] = [];
-  for (const [, node] of services) lines.push(formatGameTreeNode(node));
+  for (const [, node] of services) appendGameTreeLines(node, 0, lines);
   return lines.join('\n');
 };

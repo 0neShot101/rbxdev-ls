@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { workspace } from 'vscode';
-import { LanguageClient, TransportKind } from 'vscode-languageclient/node';
+import { LanguageClient, State, TransportKind } from 'vscode-languageclient/node';
 
 import { createBridge } from '#extension/controllers/bridge';
 import { createConsole } from '#extension/controllers/console';
@@ -91,7 +91,16 @@ export const activate = (context: ExtensionContext): void => {
     }),
   );
 
-  void client.start().then(() => registerMcpTools(context, client, bridge.isConnected));
+  void client.start().then(() => {
+    registerMcpTools(context, client, bridge.isConnected);
+    void bridge.poll();
+  });
+
+  context.subscriptions.push(
+    client.onDidChangeState(event => {
+      if (event.newState === State.Running) void bridge.poll();
+    }),
+  );
 
   context.subscriptions.push(
     workspace.onDidChangeConfiguration(event => {
@@ -99,12 +108,6 @@ export const activate = (context: ExtensionContext): void => {
         void client.sendRequest('custom/setApiUpdates', { 'enabled': isApiAutoUpdateEnabled() });
     }),
   );
-
-  const statusInterval = setInterval(() => bridge.poll(), 500);
-  context.subscriptions.push({ 'dispose': () => clearInterval(statusInterval) });
-
-  setTimeout(() => bridge.poll(), 1000);
-
   log('rbxdev-ls extension activated');
 };
 

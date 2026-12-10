@@ -1,5 +1,6 @@
 import type { ClientCapabilities, ClientType } from '@typings/clientType';
 import type {
+  ClientMessage,
   GameTreeNode,
   ModuleInterface,
   ModuleReference,
@@ -44,7 +45,7 @@ export interface ForwardedSpyRequest {
 export interface BridgeCore {
   readonly liveGameModel: LiveGameModel;
   readonly handleMessage: (data: string) => void;
-  /** Records a proxy-forwarded spy policy request so its acknowledgement updates the policy replayed after reload. */
+  readonly handleParsedMessage: (message: ClientMessage) => void;
   readonly observeForwardedRequest: (data: string) => void;
   readonly setStatus: (status: BridgeStatus) => void;
   readonly setConnected: (connected: boolean) => void;
@@ -230,4 +231,5 @@ export interface LiveGameModel {
   readonly services: ReadonlyMap<string, GameTreeNode>;
   getNode: (path: string[]) => GameTreeNode | undefined;
   getChildren: (path: string[]) => ReadonlyMap<string, GameTreeNode> | undefined;
+  hasDescendantName?: (name: string) => boolean;
 }

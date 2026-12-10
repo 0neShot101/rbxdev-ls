@@ -2,6 +2,7 @@ import { defineSymbol } from '@analyzer/environment';
 import {
   AnyType,
   BooleanType,
+  EMPTY_PROPERTIES,
   NilType,
   NumberType,
   StringType,
@@ -12,13 +13,17 @@ import {
 import type { TypeEnvironment } from '@typings/environment';
 import type { DocComment } from '@typings/parser';
 
+const EMPTY_DOC_PARAMS: DocComment['params'] = [];
+const EMPTY_DOC_RETURNS: DocComment['returns'] = [];
+const EMPTY_DOC_FIELDS: DocComment['fields'] = [];
+
 const doc = (description: string): DocComment => ({
   description,
-  'params': [],
-  'returns': [],
+  'params': EMPTY_DOC_PARAMS,
+  'returns': EMPTY_DOC_RETURNS,
   'type': undefined,
   'class': undefined,
-  'fields': [],
+  'fields': EMPTY_DOC_FIELDS,
   'deprecated': undefined,
   'raw': description,
 });
@@ -113,7 +118,7 @@ export const addLuarmorGlobals = (env: TypeEnvironment): void => {
         { 'name': 'url', 'type': StringType, 'optional': false },
         {
           'name': 'data',
-          'type': createTableType(new Map(), { 'indexer': { 'keyType': StringType, 'valueType': AnyType } }),
+          'type': createTableType(EMPTY_PROPERTIES, { 'indexer': { 'keyType': StringType, 'valueType': AnyType } }),
           'optional': false,
         },
       ],

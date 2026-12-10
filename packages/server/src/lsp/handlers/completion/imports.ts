@@ -38,19 +38,26 @@ export const getAutoImportCompletions = (
     if (dataModelPath !== undefined) currentDataModelPath = dataModelPath;
   }
 
-  const lines = content.split('\n');
   let insertLine = 0;
+  let lineStart = 0;
+  let lineIndex = 0;
+  let inRequireBlock = false;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]?.trim() ?? '';
-    if (line === '' || line.startsWith('--')) insertLine = i + 1;
-    else break;
-  }
+  while (lineStart <= content.length) {
+    const nl = content.indexOf('\n', lineStart);
+    const lineEnd = nl === -1 ? content.length : nl;
+    const trimmed = content.slice(lineStart, lineEnd).trim();
 
-  for (let i = insertLine; i < lines.length; i++) {
-    const line = lines[i]?.trim() ?? '';
-    if (line.startsWith('local') && line.includes('require(')) insertLine = i + 1;
-    else if (line !== '' && line.startsWith('--') === false) break;
+    if (inRequireBlock === false && (trimmed === '' || trimmed.startsWith('--'))) insertLine = lineIndex + 1;
+    else {
+      inRequireBlock = true;
+      if (trimmed.startsWith('local') && trimmed.includes('require(')) insertLine = lineIndex + 1;
+      else if (trimmed !== '' && trimmed.startsWith('--') === false) break;
+    }
+
+    if (nl === -1) break;
+    lineStart = nl + 1;
+    lineIndex++;
   }
 
   const items: CompletionItem[] = [];

@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { createBridgeCore } from '@executor/bridgeCore';
-import { frameText, parseProxyHandshake, parseProxyMessage } from '@executor/protocol';
+import { frameText, parseProxyHandshake, parseProxyOrClientMessage } from '@executor/protocol';
 
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 
@@ -155,6 +155,7 @@ export const createExecutorBridge = (log: (message: string) => void): ExecutorBr
     });
 
     ws.on('close', () => {
+      if (executorClient !== ws) return;
       log('[bridge] Executor disconnected');
       if (handshakeTimeout !== undefined) {
         clearTimeout(handshakeTimeout);
@@ -210,7 +211,7 @@ export const createExecutorBridge = (log: (message: string) => void): ExecutorBr
     log(`[bridge] Port ${port} in use, falling back to proxy mode`);
 
     try {
-      proxyWs = new WebSocket(`ws://127.0.0.1:${port}`);
+      proxyWs = new WebSocket(`ws://127.0.0.1:${port}`, { 'perMessageDeflate': false });
 
       proxyWs.on('open', () => {
         if (proxyWs === undefined) return;
@@ -220,10 +221,11 @@ export const createExecutorBridge = (log: (message: string) => void): ExecutorBr
 
       proxyWs.on('message', (data: Buffer | string) => {
         const raw = frameText(data);
-        const message = parseProxyMessage(raw);
-        if (message === undefined) return core.handleMessage(raw);
+        const message = parseProxyOrClientMessage(raw);
+        if (message === undefined) return log('[bridge] Received invalid message');
         if (message.type === 'proxyWelcome') return handleProxyWelcome(message);
-        return handleProxyStatusChange(message);
+        if (message.type === 'proxyStatusChange') return handleProxyStatusChange(message);
+        return core.handleParsedMessage(message);
       });
 
       proxyWs.on('close', () => {
@@ -273,7 +275,7 @@ export const createExecutorBridge = (log: (message: string) => void): ExecutorBr
         response.end('Not found');
       });
 
-      server = new WebSocketServer({ 'noServer': true });
+      server = new WebSocketServer({ 'noServer': true, 'perMessageDeflate': false });
       core.setStatus('waiting');
 
       httpServer.on('upgrade', (request: IncomingMessage, socket, head) => {

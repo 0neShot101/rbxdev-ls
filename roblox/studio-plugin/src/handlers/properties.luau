@@ -65,6 +65,10 @@ local getDefaultProperties = function(className)
   return { 'Name', 'ClassName' }
 end
 
+local readProperty = function(instance, propName)
+  return instance[propName]
+end
+
 properties.getProperties = function(path, requestedProps)
   local instance = protocol.resolveInstancePath(path)
   if instance == nil then
@@ -73,12 +77,12 @@ properties.getProperties = function(path, requestedProps)
 
   local props      = {}
   local propsToGet = requestedProps or getDefaultProperties(instance.ClassName)
+  local count      = 0
   for _, propName in ipairs(propsToGet) do
-    local ok, value = pcall(function()
-      return instance[propName]
-    end)
+    local ok, value = pcall(readProperty, instance, propName)
     if ok then
-      table.insert(props, protocol.serializePropertyValue(propName, value))
+      count = count + 1
+      props[count] = protocol.serializePropertyValue(propName, value)
     end
   end
   return { success = true, properties = props }

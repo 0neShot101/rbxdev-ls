@@ -47,8 +47,9 @@ export const createMcpServer = (injectedBridge?: ExecutorBridge): McpServerHandl
     { 'capabilities': { 'tools': {}, 'resources': {} }, 'instructions': MCP_INSTRUCTIONS },
   );
 
+  const resourceList = { 'resources': [...resources] };
   server.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
-  server.server.setRequestHandler(ListResourcesRequestSchema, async () => ({ 'resources': [...resources] }));
+  server.server.setRequestHandler(ListResourcesRequestSchema, async () => resourceList);
   server.server.setRequestHandler(ReadResourceRequestSchema, async request => readResource(request, bridge, logBuffer));
   server.server.setRequestHandler(CallToolRequestSchema, async request => handleToolCall(request, bridge, logBuffer));
 

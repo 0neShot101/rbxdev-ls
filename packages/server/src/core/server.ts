@@ -344,6 +344,14 @@ export const startServer = (state: ServerState): void => {
   executorBridge.onLog(log => connection.sendNotification('custom/log', log));
   executorBridge.onGameTreeUpdate(nodes => connection.sendNotification('custom/gameTreeUpdate', nodes));
   executorBridge.onRemoteSpy(call => connection.sendNotification('custom/remoteSpy', call));
+  executorBridge.onStatusChange(() =>
+    connection.sendNotification('custom/executorStatusChanged', {
+      'isRunning': executorBridge.isRunning,
+      'isConnected': executorBridge.isConnected,
+      'executorName': executorBridge.executorName,
+      'clientType': executorBridge.clientType,
+    }),
+  );
 
   setupDiagnosticsHandler(connection, documents, documentManager, executorBridge.liveGameModel);
   setupCompletionHandler(connection, documents, documentManager, executorBridge);

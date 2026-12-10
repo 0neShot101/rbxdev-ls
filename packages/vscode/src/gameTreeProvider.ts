@@ -24,7 +24,7 @@ import type {
 const GAME_TREE_MIME_TYPE = 'application/vnd.code.tree.rbxdev-gametree';
 
 /** Class names rendered and context-keyed as scripts in the tree. */
-const SCRIPT_CLASSES = ['Script', 'LocalScript', 'ModuleScript'];
+const SCRIPT_CLASSES = { 'Script': true, 'LocalScript': true, 'ModuleScript': true } satisfies Record<string, true>;
 
 /** Map of class names to icon file names */
 const CLASS_ICON_MAP = new Map(
@@ -408,7 +408,7 @@ export class GameTreeDataProvider implements TreeDataProvider<GameTreeItem>, Tre
   /** Cache of fetched children by JSON-serialized path */
   private childrenCache: Map<string, CachedChildren> = new Map();
   private readonly searchVisitedPaths = new Set<string>();
-
+  private readonly iconCache = new Map<string, Uri>();
   /** Search state */
   private searchOptions: SearchOptions | undefined;
   private searchResults: GameTreeItem[] = [];
@@ -504,7 +504,7 @@ export class GameTreeDataProvider implements TreeDataProvider<GameTreeItem>, Tre
     const { query, searchByName, searchByClass } = this.searchOptions;
 
     const searchNode = (node: GameTreeNode, path: ReadonlyArray<string>, isService: boolean): void => {
-      const pathKey = JSON.stringify(path);
+      const pathKey = path.join('\x1f');
       if (this.searchVisitedPaths.has(pathKey)) return;
       this.searchVisitedPaths.add(pathKey);
       const matchesName = searchByName && node.name.toLowerCase().includes(query);
@@ -545,7 +545,7 @@ export class GameTreeDataProvider implements TreeDataProvider<GameTreeItem>, Tre
 
   private static contextValueFor = (element: GameTreeItem): string => {
     if (element.isService) return 'service';
-    return SCRIPT_CLASSES.includes(element.className) ? 'script' : 'instance';
+    return Object.prototype.hasOwnProperty.call(SCRIPT_CLASSES, element.className) ? 'script' : 'instance';
   };
 
   getTreeItem = (element: GameTreeItem): TreeItem => {
@@ -584,6 +584,16 @@ export class GameTreeDataProvider implements TreeDataProvider<GameTreeItem>, Tre
     const nameFrequency = new Map<string, number>();
     for (const child of children) nameFrequency.set(child.name, (nameFrequency.get(child.name) ?? 0) + 1);
 
+    if (nameFrequency.size === children.length)
+      return children.map(child => ({
+        'name': child.name,
+        'className': child.className,
+        'path': [...parentPath, child.name],
+        'children': child.children,
+        'hasChildren': child.hasChildren,
+        isService,
+      }));
+
     const nameIndex = new Map<string, number>();
 
     return children.map(child => {
@@ -612,7 +622,7 @@ export class GameTreeDataProvider implements TreeDataProvider<GameTreeItem>, Tre
     if (element.children !== undefined && element.children.length > 0)
       return this.mapChildrenToItems(element.children, element.path);
 
-    const pathKey = JSON.stringify(element.path);
+    const pathKey = element.path.join('\x1f');
     const cached = this.childrenCache.get(pathKey);
     if (cached !== undefined) return this.mapChildrenToItems(cached.children, element.path);
 
@@ -714,12 +724,17 @@ export class GameTreeDataProvider implements TreeDataProvider<GameTreeItem>, Tre
   };
 
   private getIconForClass = (className: string): Uri => {
+    const cached = this.iconCache.get(className);
+    if (cached !== undefined) return cached;
+
     const iconName =
       CLASS_ICON_MAP.get(className) ??
       (className.includes('Value')
         ? matchIcon(className, VALUE_ICON_RULES, 'intvalue')
         : matchIcon(className, CLASS_ICON_RULES, 'default'));
 
-    return Uri.file(path.join(this.extensionPath, 'images', `${iconName}.svg`));
+    const uri = Uri.file(path.join(this.extensionPath, 'images', `${iconName}.svg`));
+    this.iconCache.set(className, uri);
+    return uri;
   };
 }
