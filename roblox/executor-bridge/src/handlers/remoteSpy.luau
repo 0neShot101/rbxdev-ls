@@ -131,6 +131,9 @@ local createNamecallProxy = function(logRemoteCall)
   local original
   local capture = createCapture(logRemoteCall)
   local proxy = wrapProxy(function(...)
+    if not state.remoteSpyEnabled then
+      return original(...)
+    end
     local method = getNamecallMethodSafe()
     local onReturn
     if method == 'FireServer' or method == 'InvokeServer' then
@@ -357,30 +360,42 @@ M.handleSetRemoteSpyEnabled = function(message)
         state.spyCleanup()
         rememberCleanup(nil)
       end
+      local lastRawFilter = nil
+      local lowerFilter   = ''
       local logRemoteCall = function(self, method, className, blocked, remoteName, remotePath, origin, ...)
+        if not state.remoteSpyEnabled or not state.connected then
+          return nil
+        end
+        local rawFilter = state.remoteSpyFilter
+        if blocked ~= true and rawFilter ~= '' then
+          if rawFilter ~= lastRawFilter then
+            lastRawFilter = rawFilter
+            lowerFilter   = rawFilter:lower()
+          end
+          if remoteName:lower():find(lowerFilter) == nil then
+            return nil
+          end
+        end
+
         local args    = { ... }
         local numArgs = select('#', ...)
         local ok, onReturn = pcall(function()
-          if not state.remoteSpyEnabled or not state.connected then
-            return
-          end
-          if
-            blocked ~= true
-            and state.remoteSpyFilter ~= ''
-            and remoteName:lower():find(state.remoteSpyFilter:lower()) == nil
-          then
-            return
-          end
-
           nextCall = nextCall + 1
+          local arguments, code
+          if protocol.formatRemoteCall ~= nil then
+            arguments, code = protocol.formatRemoteCall(self, method, unpack(args, 1, numArgs))
+          else
+            arguments = protocol.serializeArguments(unpack(args, 1, numArgs))
+            code      = protocol.generateRemoteCode(self, method, unpack(args, 1, numArgs))
+          end
           local call = {
             id = tostring(state.BRIDGE_ID or 'spy') .. ':' .. tostring(nextCall),
             remoteName = remoteName,
             remotePath = remotePath,
             remoteType = className,
             method = method,
-            arguments = protocol.serializeArguments(unpack(args, 1, numArgs)),
-            code = protocol.generateRemoteCode(self, method, unpack(args, 1, numArgs)),
+            arguments = arguments,
+            code = code,
             timestamp = os.time(),
             source = origin,
             _blocked = blocked == true,
