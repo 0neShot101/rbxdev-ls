@@ -7,7 +7,17 @@ import { isLineIgnored, parseIgnoreDirectives } from '@analyzer/ignoreDirectives
 import { AnyType, createFunctionType, createTableType } from '@analyzer/values';
 import { buildGlobalEnvironment } from '@definitions/globals';
 import { loadWorkspaceGlobals } from '@definitions/loader';
-import { parse } from '@parser/parser';
+import { lexTrailingTrivia } from '@parser/lexer';
+import { parse, parseFromOffset } from '@parser/parser';
+import {
+  LineIndex,
+  SourceRange,
+  chunkLineCount,
+  rangeEndLine,
+  rangeEndOffset,
+  rangeStartLine,
+  rangeStartOffset,
+} from '@parser/range';
 import { buildModuleIndex, extractModuleExports, resolveLocalModulePath, searchExports } from '@workspace/moduleIndex';
 import { loadRojoState } from '@workspace/rojo';
 import { loadSourcemapState } from '@workspace/sourcemap';
@@ -15,10 +25,17 @@ import { isString } from '@utils/guards';
 
 import type { TextDocument } from 'vscode-languageserver-textdocument';
 
-import type { Chunk, Comment } from '@typings/ast';
-import type { RequiredModule, RequireResolver, TypeCheckResult, TypeDiagnostic } from '@typings/checker';
+import type { Chunk, Comment, Statement } from '@typings/ast';
+import type {
+  CheckerOptions,
+  RequiredModule,
+  RequireResolver,
+  TypeCheckResult,
+  TypeDiagnostic,
+} from '@typings/checker';
 import type { LoadedDefinitions } from '@typings/definitions';
 import type { DocumentManager, ParsedDocument } from '@typings/lsp';
+import type { ParseResult } from '@typings/parser';
 import type { TypeCheckMode } from '@typings/subtyping';
 import type { LuauType, PropertyType } from '@typings/types';
 import type { ModuleExport, ModuleInfo, RojoState } from '@typings/workspace';
@@ -26,6 +43,96 @@ import type { ModuleExport, ModuleInfo, RojoState } from '@typings/workspace';
 /** Maximum number of cached documents */
 const MAX_CACHE_SIZE = 100;
 
+const isDirectiveComment = (value: string): boolean =>
+  value.startsWith('--!') || value.startsWith('---') || value.includes('@rbxls-');
+
+const diffDocumentText = (prev: string, next: string) => {
+  const prevLen = prev.length;
+  const nextLen = next.length;
+  if (nextLen > prevLen && next.startsWith(prev)) return { 'editStart': prevLen, 'oldEnd': prevLen, 'newEnd': nextLen };
+  if (prevLen > nextLen && prev.startsWith(next)) return { 'editStart': nextLen, 'oldEnd': prevLen, 'newEnd': nextLen };
+
+  const minLen = prevLen < nextLen ? prevLen : nextLen;
+  let low = 0;
+  let high = minLen;
+  while (low < high) {
+    const mid = (low + high + 1) >>> 1;
+    if (prev.slice(low, mid) === next.slice(low, mid)) low = mid;
+    else high = mid - 1;
+  }
+
+  const editStart = low;
+  const maxSuffix = minLen - editStart;
+  let sufLow = 0;
+  let sufHigh = maxSuffix;
+  while (sufLow < sufHigh) {
+    const mid = (sufLow + sufHigh + 1) >>> 1;
+    if (prev.slice(prevLen - mid, prevLen - sufLow) === next.slice(nextLen - mid, nextLen - sufLow)) sufLow = mid;
+    else sufHigh = mid - 1;
+  }
+
+  return {
+    editStart,
+    'oldEnd': prevLen - sufLow,
+    'newEnd': nextLen - sufLow,
+  };
+};
+
+const findFirstCommentAtOrAfter = (comments: ReadonlyArray<Comment>, offset: number): number => {
+  let low = 0;
+  let high = comments.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const comment = comments[mid];
+    if (comment !== undefined && rangeEndOffset(comment.range) < offset) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+};
+
+const findFirstStatementAtOrAfter = (body: ReadonlyArray<Statement>, offset: number): number => {
+  let low = 0;
+  let high = body.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const stmt = body[mid];
+    if (stmt !== undefined && rangeEndOffset(stmt.range) < offset) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+};
+
+const isWordCharCode = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+
+const startsWithSafeStmtKeyword = (content: string, start: number, limit: number): boolean => {
+  if (start >= limit) return false;
+  let keyword: string;
+  switch (content.charCodeAt(start)) {
+    case 100:
+      keyword = 'do';
+      break;
+    case 102:
+      keyword = content.charCodeAt(start + 1) === 111 ? 'for' : 'function';
+      break;
+    case 105:
+      keyword = 'if';
+      break;
+    case 108:
+      keyword = 'local';
+      break;
+    case 114:
+      keyword = content.charCodeAt(start + 2) === 112 ? 'repeat' : 'return';
+      break;
+    case 119:
+      keyword = 'while';
+      break;
+    default:
+      return false;
+  }
+  const end = start + keyword.length;
+  return end < limit && content.startsWith(keyword, start) && isWordCharCode(content.charCodeAt(end)) === false;
+};
 const countLines = (content: string): number => {
   let count = 1;
   for (let i = 0; i < content.length; i++) if (content[i] === '\n') count++;
@@ -34,7 +141,7 @@ const countLines = (content: string): number => {
 
 const detectTypeCheckMode = (comments: ReadonlyArray<Comment>): TypeCheckMode => {
   for (const comment of comments) {
-    if (comment.range.start.line > 5) break;
+    if (rangeStartLine(comment.range) > 5) break;
 
     const text = comment.value.trim();
     if (text === '--!strict' || text === '!strict') return 'strict';
@@ -113,6 +220,7 @@ export const createDocumentManager = (definitions?: LoadedDefinitions): Document
   const globalEnv = buildGlobalEnvironment(definitions);
   const documents = new Map<string, ParsedDocument>();
   const documentCache = new Map<string, ParsedDocument>();
+  const docsWithIgnoreDirectives = new WeakSet<ParsedDocument>();
   const openFileAsts = new Map<string, Chunk>();
 
   const moduleDependencies = new Map<string, ReadonlySet<string>>();
@@ -197,6 +305,16 @@ export const createDocumentManager = (definitions?: LoadedDefinitions): Document
     return fromFile(rootFilePath);
   };
 
+  const storeParsedDocument = (uri: string, parsed: ParsedDocument): void => {
+    documentCache.set(uri, parsed);
+    if (documentCache.size > MAX_CACHE_SIZE) {
+      /** Over the limit, the oldest half of the cache is evicted. */
+      const keys = [...documentCache.keys()].slice(0, Math.floor(MAX_CACHE_SIZE / 2));
+      for (const key of keys) documentCache.delete(key);
+    }
+    documents.set(uri, parsed);
+  };
+
   const parseDocument = (doc: TextDocument): ParsedDocument => {
     const uri = doc.uri;
     const version = doc.version;
@@ -209,10 +327,142 @@ export const createDocumentManager = (definitions?: LoadedDefinitions): Document
       return cached;
     }
 
-    const parseResult = parse(content);
-    const ast = parseResult.ast;
     const filePath = getFilePath(uri);
-    const previousDoc = documents.get(uri);
+    const previousDoc = documents.get(uri) ?? cached;
+    let diff: { readonly editStart: number; readonly oldEnd: number; readonly newEnd: number } | undefined;
+
+    if (
+      cached !== undefined &&
+      cached.ast !== undefined &&
+      cached.parseErrors.length === 0 &&
+      docsWithIgnoreDirectives.has(cached) === false &&
+      cached.ast.range instanceof SourceRange &&
+      cached.ast.range.lines instanceof LineIndex
+    ) {
+      const prevAst = cached.ast;
+      const prevLines = cached.ast.range.lines;
+      diff = diffDocumentText(cached.content, content);
+      const lastStmt = prevAst.body[prevAst.body.length - 1];
+      const lastStmtEnd = lastStmt !== undefined ? rangeEndOffset(lastStmt.range) : 0;
+      const keepComments = findFirstCommentAtOrAfter(prevAst.comments, diff.editStart);
+      let tailStart = diff.editStart;
+      const firstEditedComment = prevAst.comments[keepComments];
+      if (firstEditedComment !== undefined) {
+        const commentStart = rangeStartOffset(firstEditedComment.range);
+        if (commentStart < tailStart) tailStart = commentStart;
+      }
+
+      if (tailStart >= lastStmtEnd) {
+        let hasDirective = false;
+        for (let i = keepComments; i < prevAst.comments.length; i++) {
+          const comment = prevAst.comments[i];
+          if (comment !== undefined && isDirectiveComment(comment.value)) {
+            hasDirective = true;
+            break;
+          }
+        }
+        if (hasDirective === false) {
+          const trailing = lexTrailingTrivia(content, tailStart, prevLines);
+          if (trailing !== undefined) {
+            const comments =
+              keepComments === 0
+                ? trailing.comments
+                : [...prevAst.comments.slice(0, keepComments), ...trailing.comments];
+            const chunkStart = prevAst.body.length > 0 ? rangeStartOffset(prevAst.range) : content.length;
+            const ast: Chunk = {
+              'kind': 'Chunk',
+              'body': prevAst.body,
+              comments,
+              'range': new SourceRange(chunkStart, content.length, trailing.lines),
+            };
+            if (filePath !== undefined && cached.content !== content) {
+              const key = fileKey(filePath);
+              openFileAsts.set(key, ast);
+              invalidateModuleConsumers(key, uri);
+            }
+            const parsed: ParsedDocument = {
+              uri,
+              version,
+              content,
+              ast,
+              'parseErrors': cached.parseErrors,
+              'typeErrors': cached.typeErrors,
+              'typeCheckResult': cached.typeCheckResult,
+            };
+            const prevDeps = moduleDependencies.get(uri);
+            if (prevDeps === undefined) moduleDependencies.delete(uri);
+            invalidatedConsumers?.delete(uri);
+            storeParsedDocument(uri, parsed);
+            return parsed;
+          }
+        }
+      }
+    }
+
+    let parseResult: ParseResult | undefined;
+    let reusedPrefixStmts = 0;
+    if (
+      previousDoc !== undefined &&
+      previousDoc.ast !== undefined &&
+      previousDoc.parseErrors.length === 0 &&
+      docsWithIgnoreDirectives.has(previousDoc) === false &&
+      previousDoc.ast.range instanceof SourceRange &&
+      previousDoc.ast.range.lines instanceof LineIndex &&
+      previousDoc.ast.body.length >= 2
+    ) {
+      const prevAst = previousDoc.ast;
+      const prevLines = previousDoc.ast.range.lines;
+      diff ??= diffDocumentText(previousDoc.content, content);
+      const editStmtIdx = findFirstStatementAtOrAfter(prevAst.body, diff.editStart);
+      let keepStmts = 0;
+      if (editStmtIdx > 0) {
+        const target = prevAst.body[editStmtIdx];
+        keepStmts =
+          target !== undefined &&
+          startsWithSafeStmtKeyword(previousDoc.content, rangeStartOffset(target.range), diff.editStart)
+            ? editStmtIdx
+            : editStmtIdx - 1;
+      }
+      if (keepStmts >= 1) {
+        const reparseStmt = prevAst.body[keepStmts];
+        const prevKeptStmt = prevAst.body[keepStmts - 1];
+        const prevKeptEnd = prevKeptStmt !== undefined ? rangeEndOffset(prevKeptStmt.range) : 0;
+        let reparseOffset = reparseStmt !== undefined ? rangeStartOffset(reparseStmt.range) : diff.editStart;
+        if (diff.editStart < reparseOffset) reparseOffset = diff.editStart;
+        let keepComments = findFirstCommentAtOrAfter(prevAst.comments, reparseOffset);
+        const firstReparsedComment = prevAst.comments[keepComments];
+        if (firstReparsedComment !== undefined) {
+          const commentStart = rangeStartOffset(firstReparsedComment.range);
+          if (commentStart < reparseOffset) reparseOffset = commentStart;
+        }
+        while (keepComments > 0) {
+          const prevComment = prevAst.comments[keepComments - 1];
+          if (
+            prevComment === undefined ||
+            rangeStartOffset(prevComment.range) <= prevKeptEnd ||
+            prevComment.value.startsWith('---') === false
+          )
+            break;
+          keepComments--;
+          reparseOffset = rangeStartOffset(prevComment.range);
+        }
+        if (reparseOffset > prevKeptEnd && reparseOffset <= diff.editStart) {
+          parseResult = parseFromOffset(
+            content,
+            reparseOffset,
+            prevLines,
+            prevAst.body.slice(0, keepStmts),
+            prevAst.comments.slice(0, keepComments),
+            rangeStartOffset(prevAst.range),
+            prevKeptEnd,
+          );
+          reusedPrefixStmts = keepStmts;
+        }
+      }
+    }
+
+    parseResult ??= parse(content);
+    const ast = parseResult.ast;
     if (filePath !== undefined && previousDoc?.content !== content) {
       const key = fileKey(filePath);
       openFileAsts.set(key, ast);
@@ -220,18 +470,21 @@ export const createDocumentManager = (definitions?: LoadedDefinitions): Document
     }
 
     const lastStatement = ast.body[ast.body.length - 1];
-    const totalLines = lastStatement !== undefined ? lastStatement.range.end.line : countLines(content);
+    const totalLines =
+      chunkLineCount(ast) ?? (lastStatement !== undefined ? rangeEndLine(lastStatement.range) : countLines(content));
     const ignoreState = parseIgnoreDirectives(ast.comments, totalLines);
 
-    const parseErrors: TypeDiagnostic[] = parseResult.errors
-      .filter(e => isLineIgnored(ignoreState, e.range.start.line) === false)
-      .map(e => ({
-        'message': e.message,
-        'range': e.range,
-        'severity': 'error' as const,
-        'code': 'P001',
-      }));
-
+    const parseErrors: TypeDiagnostic[] =
+      parseResult.errors.length === 0
+        ? []
+        : parseResult.errors
+            .filter(e => isLineIgnored(ignoreState, rangeStartLine(e.range)) === false)
+            .map(e => ({
+              'message': e.message,
+              'range': e.range,
+              'severity': 'error' as const,
+              'code': 'P001',
+            }));
     let typeCheckResult: TypeCheckResult | undefined;
     let typeErrors: TypeDiagnostic[] = [];
     let resolveRequire: RequireResolver | undefined;
@@ -240,21 +493,35 @@ export const createDocumentManager = (definitions?: LoadedDefinitions): Document
     const mode = detectTypeCheckMode(ast.comments);
 
     if (mode !== 'nocheck') {
-      typeCheckResult = checkProgram(ast, {
-        'globals': globalEnv,
-        'mode': mode,
-        'requireResolver': request => {
-          if (resolveRequire === undefined) {
-            dependencies = new Set();
-            resolveRequire = createRequireResolver(ast, filePath, dependencies);
-          }
-          return resolveRequire(request);
-        },
-      });
+      const recordJournal = ast.body.length >= 2 && ignoreState.ignoredLines.size === 0;
+      const prefixJournal =
+        reusedPrefixStmts > 0 && ignoreState.ignoredLines.size === 0
+          ? previousDoc?.typeCheckResult?.journal
+          : undefined;
+      const requireResolver: RequireResolver = request => {
+        if (resolveRequire === undefined) {
+          dependencies = new Set();
+          resolveRequire = createRequireResolver(ast, filePath, dependencies);
+        }
+        return resolveRequire(request);
+      };
+      const checkerOptions: CheckerOptions =
+        prefixJournal === undefined
+          ? { 'globals': globalEnv, 'mode': mode, ignoreState, recordJournal, requireResolver }
+          : {
+              'globals': globalEnv,
+              'mode': mode,
+              ignoreState,
+              recordJournal,
+              prefixJournal,
+              'prefixStatementCount': reusedPrefixStmts,
+              requireResolver,
+            };
+      typeCheckResult = checkProgram(ast, checkerOptions);
 
-      if (parseErrors.length === 0) typeErrors = typeCheckResult.diagnostics.slice();
+      if (parseErrors.length === 0 && typeCheckResult.diagnostics.length > 0)
+        typeErrors = typeCheckResult.diagnostics.slice();
     }
-
     if (
       typeCheckResult !== undefined &&
       typeCheckResult.allSymbols.size === 0 &&
@@ -276,14 +543,8 @@ export const createDocumentManager = (definitions?: LoadedDefinitions): Document
     if (dependencies === undefined) moduleDependencies.delete(uri);
     else moduleDependencies.set(uri, dependencies);
     invalidatedConsumers?.delete(uri);
-    documentCache.set(uri, parsed);
-    if (documentCache.size > MAX_CACHE_SIZE) {
-      /** Over the limit, the oldest half of the cache is evicted. */
-      const keys = [...documentCache.keys()].slice(0, Math.floor(MAX_CACHE_SIZE / 2));
-      for (const key of keys) documentCache.delete(key);
-    }
-
-    documents.set(uri, parsed);
+    if (ignoreState.ignoredLines.size > 0) docsWithIgnoreDirectives.add(parsed);
+    storeParsedDocument(uri, parsed);
     return parsed;
   };
 
