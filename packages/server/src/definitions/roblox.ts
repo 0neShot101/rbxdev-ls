@@ -1,6 +1,7 @@
 import {
   AnyType,
   BooleanType,
+  EMPTY_PROPERTIES,
   createArrayType,
   createFunctionType,
   createTableType,
@@ -13,12 +14,19 @@ import {
   createGenericRBXScriptSignalType,
   createRBXScriptSignalType,
 } from '@definitions/dataTypes';
-import { once } from '@utils/once';
-
-import type { ClassMethod, ClassProperty, FunctionParam, LuauType } from '@typings/types';
 
 import type {
-  ClassTypeUnderConstruction,
+  ClassMethod,
+  ClassProperty,
+  ClassType,
+  EventType,
+  FunctionParam,
+  LuauType,
+  PropertyType,
+  TableType,
+} from '@typings/types';
+
+import type {
   ConvertedRobloxTypes,
   MutableClassData,
   RobloxApiDump,
@@ -26,6 +34,7 @@ import type {
   RobloxClass,
   RobloxClassCatalogues,
   RobloxDeprecation,
+  RobloxEnum,
   RobloxEvent,
   RobloxFunction,
   RobloxMember,
@@ -147,11 +156,13 @@ const convertParameter = (param: RobloxParameter, dataTypeMap: Map<string, LuauT
 
 const isRobloxTagObject = (tag: RobloxTag): tag is RobloxTagObject => typeof tag === 'object' && tag !== null;
 
+const NOT_DEPRECATED: RobloxDeprecation = { 'deprecated': false, 'deprecationMessage': undefined };
+
 const getDeprecationInfo = (tags: ReadonlyArray<RobloxTag> | undefined): RobloxDeprecation => {
-  if (tags === undefined) return { 'deprecated': false, 'deprecationMessage': undefined };
+  if (tags === undefined) return NOT_DEPRECATED;
 
   const isDeprecated = tags.some(tag => tag === 'Deprecated');
-  if (isDeprecated === false) return { 'deprecated': false, 'deprecationMessage': undefined };
+  if (isDeprecated === false) return NOT_DEPRECATED;
 
   const tagObject = tags.find(isRobloxTagObject);
   const preferredName = tagObject?.PreferredDescriptorName;
@@ -160,22 +171,23 @@ const getDeprecationInfo = (tags: ReadonlyArray<RobloxTag> | undefined): RobloxD
   return { 'deprecated': true, 'deprecationMessage': message };
 };
 
-const hasClassTag = (robloxClass: RobloxClass, tag: string): boolean =>
-  robloxClass.Tags?.some(classTag => classTag === tag) === true;
-
 /** Derives service and creatable class names from Roblox API class tags, preserving upstream class order. */
 export const collectClassCatalogues = (api: RobloxApiDump | undefined): RobloxClassCatalogues => {
   if (api === undefined) return { 'serviceNames': [], 'creatableClasses': [] };
 
-  const serviceNames = api.Classes.filter(robloxClass => hasClassTag(robloxClass, 'Service')).map(
-    robloxClass => robloxClass.Name,
-  );
-  const creatableClasses = api.Classes.filter(
-    robloxClass => hasClassTag(robloxClass, 'Service') === false && hasClassTag(robloxClass, 'NotCreatable') === false,
-  ).map(robloxClass => robloxClass.Name);
+  const serviceNames: string[] = [];
+  const creatableClasses: string[] = [];
+
+  for (const robloxClass of api.Classes) {
+    const tags = robloxClass.Tags;
+    const isService = tags !== undefined && tags.some(classTag => classTag === 'Service');
+    if (isService) serviceNames.push(robloxClass.Name);
+    else if (tags === undefined || tags.some(classTag => classTag === 'NotCreatable') === false)
+      creatableClasses.push(robloxClass.Name);
+  }
+
   return { serviceNames, creatableClasses };
 };
-
 const withDeprecation = <T extends ClassProperty | ClassMethod>(member: T, deprecation: RobloxDeprecation): T => {
   if (deprecation.deprecated === false) return member;
   if (deprecation.deprecationMessage === undefined) return { ...member, 'deprecated': true };
@@ -236,80 +248,140 @@ const convertMembers = (
   return { properties, methods };
 };
 
+const REMOTE_CLASSES = {
+  'RemoteEvent': true,
+  'RemoteFunction': true,
+  'UnreliableRemoteEvent': true,
+} satisfies Record<string, true>;
+const convertEnumItems = (enumDef: RobloxEnum): ReadonlyMap<string, PropertyType> => {
+  const enumItems = new Map<string, PropertyType>();
+  for (const item of enumDef.Items)
+    enumItems.set(item.Name, {
+      'type': { 'kind': 'Literal', 'value': item.Value, 'baseType': 'number' },
+      'readonly': true,
+      'optional': false,
+    });
+  return enumItems;
+};
+
+const EMPTY_EVENTS: ReadonlyMap<string, EventType> = new Map();
+const EMPTY_TAGS: ReadonlyArray<string> = [];
+
+const resolveLazyClassMembers = (
+  cls: RobloxClass | undefined,
+  dataTypes: Map<string, LuauType> | undefined,
+  classes: ReadonlyMap<string, LuauType> | undefined,
+): Pick<MutableClassData, 'properties' | 'methods'> => {
+  if (cls === undefined || dataTypes === undefined || classes === undefined)
+    return { 'properties': new Map(), 'methods': new Map() };
+  const converted = convertMembers(cls, dataTypes);
+  return Object.hasOwn(REMOTE_CLASSES, cls.Name) ? applyRemoteMembers(cls.Name, converted, classes) : converted;
+};
+
+class LazyRobloxClass implements ClassType {
+  readonly kind = 'Class';
+  readonly name: string;
+  superclass: ClassType | undefined = undefined;
+  readonly events = EMPTY_EVENTS;
+  readonly tags = EMPTY_TAGS;
+  private cls: RobloxClass | undefined;
+  private dataTypes: Map<string, LuauType> | undefined;
+  private classes: ReadonlyMap<string, LuauType> | undefined;
+  private cached: Pick<MutableClassData, 'properties' | 'methods'> | undefined;
+
+  constructor(cls: RobloxClass, dataTypes: Map<string, LuauType>, classes: ReadonlyMap<string, LuauType>) {
+    this.name = cls.Name;
+    this.cls = cls;
+    this.dataTypes = dataTypes;
+    this.classes = classes;
+  }
+
+  get properties(): ReadonlyMap<string, ClassProperty> {
+    if (this.cached === undefined) {
+      this.cached = resolveLazyClassMembers(this.cls, this.dataTypes, this.classes);
+      this.cls = undefined;
+      this.dataTypes = undefined;
+      this.classes = undefined;
+    }
+    return this.cached.properties;
+  }
+
+  get methods(): ReadonlyMap<string, ClassMethod> {
+    if (this.cached === undefined) {
+      this.cached = resolveLazyClassMembers(this.cls, this.dataTypes, this.classes);
+      this.cls = undefined;
+      this.dataTypes = undefined;
+      this.classes = undefined;
+    }
+    return this.cached.methods;
+  }
+}
+
+class LazyEnumTable implements TableType {
+  readonly kind = 'Table';
+  readonly indexer = undefined;
+  readonly metatable = undefined;
+  readonly isArray = false;
+  private enumDef: RobloxEnum | undefined;
+  private cached: ReadonlyMap<string, PropertyType> | undefined;
+
+  constructor(enumDef: RobloxEnum) {
+    this.enumDef = enumDef;
+  }
+
+  get properties(): ReadonlyMap<string, PropertyType> {
+    if (this.cached === undefined) {
+      const enumDef = this.enumDef;
+      this.enumDef = undefined;
+      this.cached = enumDef !== undefined ? convertEnumItems(enumDef) : EMPTY_PROPERTIES;
+    }
+    return this.cached;
+  }
+}
+
 /**
  * Converts a Roblox API dump to Luau type definitions. Every class exists immediately with its name and superclass;
- * a class's properties and methods are converted the first time either map is read.
+ * a class's properties and methods and each enum's items are converted on first access.
  */
 export const convertRobloxApiToTypes = (api: RobloxApiDump): ConvertedRobloxTypes => {
-  const classes = new Map<string, LuauType>();
-  const constructedClasses = new Map<string, ClassTypeUnderConstruction>();
+  const classes = new Map<string, ClassType>();
   const enums = new Map<string, LuauType>();
   const dataTypes = createDataTypeInstances();
 
-  for (const cls of api.Classes) {
-    const members = once(() => convertMembers(cls, dataTypes));
-    const classType: ClassTypeUnderConstruction = {
-      'kind': 'Class',
-      'name': cls.Name,
-      'superclass': undefined,
-      get 'properties'() {
-        return members().properties;
-      },
-      get 'methods'() {
-        return members().methods;
-      },
-      'events': new Map(),
-      'tags': [],
-    };
-    constructedClasses.set(cls.Name, classType);
-    classes.set(cls.Name, classType);
-  }
+  for (const cls of api.Classes) classes.set(cls.Name, new LazyRobloxClass(cls, dataTypes, classes));
 
   for (const cls of api.Classes)
     if (cls.Superclass !== '<<<ROOT>>>') {
-      const classType = constructedClasses.get(cls.Name);
-      const superType = constructedClasses.get(cls.Superclass);
-      if (classType !== undefined && superType !== undefined) classType.superclass = superType;
+      const classType = classes.get(cls.Name);
+      const superType = classes.get(cls.Superclass);
+      if (classType instanceof LazyRobloxClass && superType instanceof LazyRobloxClass)
+        classType.superclass = superType;
     }
 
-  injectRemoteMethods(classes, constructedClasses);
-
-  for (const enumDef of api.Enums) {
-    const enumItems = new Map<string, { type: LuauType; readonly: boolean; optional: boolean }>();
-    for (const item of enumDef.Items)
-      enumItems.set(item.Name, {
-        'type': { 'kind': 'Literal', 'value': item.Value, 'baseType': 'number' },
-        'readonly': true,
-        'optional': false,
-      });
-    enums.set(enumDef.Name, createTableType(enumItems));
-  }
+  for (const enumDef of api.Enums) enums.set(enumDef.Name, new LazyEnumTable(enumDef));
 
   return { classes, enums, dataTypes };
 };
 
-const injectRemoteMethods = (
-  classes: Map<string, LuauType>,
-  constructedClasses: Map<string, ClassTypeUnderConstruction>,
-): void => {
+const applyRemoteMembers = (
+  name: string,
+  members: Pick<MutableClassData, 'properties' | 'methods'>,
+  classes: ReadonlyMap<string, LuauType>,
+): Pick<MutableClassData, 'properties' | 'methods'> => {
   const playerType: LuauType = classes.get('Player') ?? { 'kind': 'TypeReference', 'name': 'Player' };
   const rbxScriptSignalType = createGenericRBXScriptSignalType();
   const variadicCallback = createFunctionType([{ 'name': '...', 'type': AnyType, 'optional': false }], AnyType, {
     'isVariadic': true,
   });
+  const { methods, properties } = members;
 
-  const remoteEvent = constructedClasses.get('RemoteEvent');
-  if (remoteEvent !== undefined) {
-    const { methods, properties } = remoteEvent;
-
+  if (name === 'RemoteEvent' || name === 'UnreliableRemoteEvent') {
     methods.set('FireServer', {
       'func': createFunctionType([{ 'name': '...', 'type': AnyType, 'optional': false }], NilType, {
         'isVariadic': true,
-        'description':
-          'Fires the RemoteEvent to the server with the given arguments. Can only be called from a LocalScript.',
+        'description': `Fires the ${name} to the server with the given arguments. Can only be called from a LocalScript.`,
       }),
     });
-
     methods.set('FireClient', {
       'func': createFunctionType(
         [
@@ -319,37 +391,27 @@ const injectRemoteMethods = (
         NilType,
         {
           'isVariadic': true,
-          'description':
-            'Fires the RemoteEvent to a specific client with the given arguments. Can only be called from a Script.',
+          'description': `Fires the ${name} to a specific client with the given arguments. Can only be called from a Script.`,
         },
       ),
     });
-
     methods.set('FireAllClients', {
       'func': createFunctionType([{ 'name': '...', 'type': AnyType, 'optional': false }], NilType, {
         'isVariadic': true,
-        'description':
-          'Fires the RemoteEvent to all connected clients with the given arguments. Can only be called from a Script.',
+        'description': `Fires the ${name} to all connected clients with the given arguments. Can only be called from a Script.`,
       }),
     });
-
     properties.set('OnServerEvent', {
       'type': rbxScriptSignalType,
       'readonly': true,
       'security': 'None',
     });
-
     properties.set('OnClientEvent', {
       'type': rbxScriptSignalType,
       'readonly': true,
       'security': 'None',
     });
-  }
-
-  const remoteFunction = constructedClasses.get('RemoteFunction');
-  if (remoteFunction !== undefined) {
-    const { methods, properties } = remoteFunction;
-
+  } else if (name === 'RemoteFunction') {
     methods.set('InvokeServer', {
       'func': createFunctionType([{ 'name': '...', 'type': AnyType, 'optional': false }], AnyType, {
         'isVariadic': true,
@@ -357,7 +419,6 @@ const injectRemoteMethods = (
           'Invokes the RemoteFunction on the server and returns the result. Can only be called from a LocalScript.',
       }),
     });
-
     methods.set('InvokeClient', {
       'func': createFunctionType(
         [
@@ -372,13 +433,11 @@ const injectRemoteMethods = (
         },
       ),
     });
-
     properties.set('OnServerInvoke', {
       'type': variadicCallback,
       'readonly': false,
       'security': 'None',
     });
-
     properties.set('OnClientInvoke', {
       'type': variadicCallback,
       'readonly': false,
@@ -386,51 +445,5 @@ const injectRemoteMethods = (
     });
   }
 
-  const unreliableRemoteEvent = constructedClasses.get('UnreliableRemoteEvent');
-  if (unreliableRemoteEvent !== undefined) {
-    const { methods, properties } = unreliableRemoteEvent;
-
-    methods.set('FireServer', {
-      'func': createFunctionType([{ 'name': '...', 'type': AnyType, 'optional': false }], NilType, {
-        'isVariadic': true,
-        'description':
-          'Fires the UnreliableRemoteEvent to the server with the given arguments. Can only be called from a LocalScript.',
-      }),
-    });
-
-    methods.set('FireClient', {
-      'func': createFunctionType(
-        [
-          { 'name': 'player', 'type': playerType, 'optional': false },
-          { 'name': '...', 'type': AnyType, 'optional': false },
-        ],
-        NilType,
-        {
-          'isVariadic': true,
-          'description':
-            'Fires the UnreliableRemoteEvent to a specific client with the given arguments. Can only be called from a Script.',
-        },
-      ),
-    });
-
-    methods.set('FireAllClients', {
-      'func': createFunctionType([{ 'name': '...', 'type': AnyType, 'optional': false }], NilType, {
-        'isVariadic': true,
-        'description':
-          'Fires the UnreliableRemoteEvent to all connected clients with the given arguments. Can only be called from a Script.',
-      }),
-    });
-
-    properties.set('OnServerEvent', {
-      'type': rbxScriptSignalType,
-      'readonly': true,
-      'security': 'None',
-    });
-
-    properties.set('OnClientEvent', {
-      'type': rbxScriptSignalType,
-      'readonly': true,
-      'security': 'None',
-    });
-  }
+  return members;
 };

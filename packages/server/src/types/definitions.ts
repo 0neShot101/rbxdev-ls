@@ -162,7 +162,7 @@ export interface ClassTypeUnderConstruction extends ClassType {
 
 /** Luau type definitions produced from a Roblox API dump, keyed by class, enum and data type name. */
 export interface ConvertedRobloxTypes {
-  classes: Map<string, LuauType>;
+  classes: Map<string, ClassType>;
   enums: Map<string, LuauType>;
   dataTypes: Map<string, LuauType>;
 }
@@ -184,7 +184,7 @@ export interface LoadedDefinitions {
 /** Composed global environment shared by the checker and language features. */
 export interface GlobalEnvironment {
   readonly env: TypeEnvironment;
-  readonly robloxClasses: Map<string, LuauType>;
+  readonly robloxClasses: ReadonlyMap<string, LuauType>;
   readonly robloxEnums: Map<string, LuauType>;
   readonly robloxDataTypes: Map<string, LuauType>;
   readonly robloxDocs?: DocsSource | undefined;

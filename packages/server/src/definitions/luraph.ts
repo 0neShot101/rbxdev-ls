@@ -9,8 +9,8 @@ import {
   createArrayType,
   createDictionaryType,
   createFunctionType,
+  createLazyTableType,
   createNumberLiteral,
-  createTableType,
   createUnionType,
 } from '@analyzer/values';
 
@@ -22,13 +22,17 @@ const macroDocs = 'https://lura.ph/dashboard/documents/macros';
 const attributeDocs = 'https://lura.ph/dashboard/documents/attributes';
 const legacyDocs = 'https://lura.ph/dashboard/documents/v14-macros';
 
+const EMPTY_DOC_PARAMS: DocComment['params'] = [];
+const EMPTY_DOC_RETURNS: DocComment['returns'] = [];
+const EMPTY_DOC_FIELDS: DocComment['fields'] = [];
+
 const doc = (description: string, deprecated?: string): DocComment => ({
   description,
-  'params': [],
-  'returns': [],
+  'params': EMPTY_DOC_PARAMS,
+  'returns': EMPTY_DOC_RETURNS,
   'type': undefined,
   'class': undefined,
-  'fields': [],
+  'fields': EMPTY_DOC_FIELDS,
   deprecated,
   'raw': description,
 });
@@ -141,12 +145,13 @@ export const addLuraphGlobals = (env: TypeEnvironment): void => {
       'Nested functions, attributes, and other macros are allowed, but ENCRYPT cannot be used inside a precheck.',
   );
 
-  const rewriteOptions = createTableType(
-    new Map([
-      ['preset', { 'type': StringType, 'readonly': false, 'optional': true }],
-      ['budget', { 'type': StringType, 'readonly': false, 'optional': true }],
-      ['context', { 'type': createArrayType(AnyType), 'readonly': false, 'optional': true }],
-    ]),
+  const rewriteOptions = createLazyTableType(
+    () =>
+      new Map([
+        ['preset', { 'type': StringType, 'readonly': false, 'optional': true }],
+        ['budget', { 'type': StringType, 'readonly': false, 'optional': true }],
+        ['context', { 'type': createArrayType(AnyType), 'readonly': false, 'optional': true }],
+      ]),
   );
   register(
     'LPH_REWRITE',
@@ -163,29 +168,35 @@ export const addLuraphGlobals = (env: TypeEnvironment): void => {
       'A constant-only expression requires at least 2 context identifiers. Not a replacement for arbitrary floating-point arithmetic.',
   );
 
-  const stackProperties = new Map<string, PropertyType>();
-  const stack = createTableType(stackProperties, { 'indexer': { 'keyType': NumberType, 'valueType': AnyType } });
-  const packed = createTableType(new Map([['n', { 'type': NumberType, 'readonly': false, 'optional': false }]]), {
-    'indexer': { 'keyType': NumberType, 'valueType': AnyType },
-  });
   const range: ReadonlyArray<FunctionParam> = [
     { 'name': 'i', 'type': NumberType, 'optional': true },
     { 'name': 'j', 'type': NumberType, 'optional': true },
   ];
-
-  for (const [name, result] of new Map<string, LuauType>([
-    ['pack', packed],
-    ['unpack', AnyType],
-    ['clear', NilType],
-  ]))
-    stackProperties.set(name, {
-      'type': createFunctionType(range, result, {
-        'thisType': stack,
-        'description': `Compiler proxy ${name}(i?, j?) over an inclusive array range. Omitted bounds select the entire allocation.`,
-      }),
-      'readonly': true,
-      'optional': false,
-    });
+  const packed = createLazyTableType(
+    () => new Map([['n', { 'type': NumberType, 'readonly': false, 'optional': false }]]),
+    { 'indexer': { 'keyType': NumberType, 'valueType': AnyType } },
+  );
+  const stack: LuauType = createLazyTableType(
+    () => {
+      const stackProperties = new Map<string, PropertyType>();
+      const methods: ReadonlyArray<readonly [string, LuauType]> = [
+        ['pack', packed],
+        ['unpack', AnyType],
+        ['clear', NilType],
+      ];
+      for (const [name, result] of methods)
+        stackProperties.set(name, {
+          'type': createFunctionType(range, result, {
+            'thisType': stack,
+            'description': `Compiler proxy ${name}(i?, j?) over an inclusive array range. Omitted bounds select the entire allocation.`,
+          }),
+          'readonly': true,
+          'optional': false,
+        });
+      return stackProperties;
+    },
+    { 'indexer': { 'keyType': NumberType, 'valueType': AnyType } },
+  );
 
   register(
     'LPH_STACKALLOC',

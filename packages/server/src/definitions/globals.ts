@@ -12,13 +12,13 @@ import { installRoots } from '@definitions/roots';
 import { installSettings } from '@definitions/settings';
 import { getDefaultSuncApi, installSunc } from '@definitions/sunc';
 import { installVector } from '@definitions/vector';
-
+import { once } from '@utils/once';
 import type { GlobalEnvironment, LoadedDefinitions } from '@typings/definitions';
 import type { TypeEnvironment } from '@typings/environment';
-import type { LuauType } from '@typings/types';
+import type { ClassType, LuauType } from '@typings/types';
 
-const publishGlobals = (globals: ReadonlyMap<string, LuauType>): TypeEnvironment => {
-  const env = createTypeEnvironment();
+const publishGlobals = (globals: ReadonlyMap<string, LuauType>, classes?: Map<string, ClassType>): TypeEnvironment => {
+  const env = createTypeEnvironment('strict', classes);
   for (const [name, type] of globals)
     env.globalScope.symbols.set(name, {
       'kind': 'Global',
@@ -38,7 +38,7 @@ export const buildGlobalEnvironment = (definitions?: LoadedDefinitions): GlobalE
   const converted =
     loaded.roblox === undefined
       ? {
-          'classes': new Map<string, LuauType>(),
+          'classes': new Map<string, ClassType>(),
           'enums': new Map<string, LuauType>(),
           'dataTypes': createDataTypeInstances(),
         }
@@ -54,12 +54,12 @@ export const buildGlobalEnvironment = (definitions?: LoadedDefinitions): GlobalE
   installBuiltins(globals);
   installSunc(globals, loaded.sunc ?? getDefaultSuncApi());
 
-  const env = publishGlobals(globals);
-  for (const [name, classType] of converted.classes) if (classType.kind === 'Class') env.classes.set(name, classType);
+  const env = publishGlobals(globals, converted.classes);
+  for (const [name, type] of converted.dataTypes) env.globalScope.types.set(name, type);
 
   addLuarmorGlobals(env);
   addLuraphGlobals(env);
-
+  const catalogues = once(() => collectClassCatalogues(loaded.roblox));
   return {
     env,
     'robloxClasses': converted.classes,
@@ -71,7 +71,12 @@ export const buildGlobalEnvironment = (definitions?: LoadedDefinitions): GlobalE
     get 'luauDocs'() {
       return loaded.luauDocs;
     },
-    ...collectClassCatalogues(loaded.roblox),
+    get 'serviceNames'() {
+      return catalogues().serviceNames;
+    },
+    get 'creatableClasses'() {
+      return catalogues().creatableClasses;
+    },
   };
 };
 

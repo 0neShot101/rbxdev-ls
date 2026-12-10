@@ -1,6 +1,7 @@
 import {
   AnyType,
   BooleanType,
+  EMPTY_PROPERTIES,
   NilType,
   NumberType,
   StringType,
@@ -247,9 +248,12 @@ export const installBuiltins = (globals: Map<string, LuauType>): void => {
     }),
   );
 
-  globals.set('_G', createTableType(new Map(), { 'indexer': { 'keyType': StringType, 'valueType': AnyType } }));
+  globals.set('_G', createTableType(EMPTY_PROPERTIES, { 'indexer': { 'keyType': StringType, 'valueType': AnyType } }));
   globals.set('_VERSION', StringType);
-  globals.set('shared', createTableType(new Map(), { 'indexer': { 'keyType': StringType, 'valueType': AnyType } }));
+  globals.set(
+    'shared',
+    createTableType(EMPTY_PROPERTIES, { 'indexer': { 'keyType': StringType, 'valueType': AnyType } }),
+  );
 
   for (const [name, type] of createAllStdLibraries()) globals.set(name, type);
 
