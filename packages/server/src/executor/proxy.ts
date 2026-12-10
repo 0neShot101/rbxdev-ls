@@ -1,7 +1,7 @@
 import { WebSocket } from 'ws';
 
 import { createBridgeCore } from '@executor/bridgeCore';
-import { frameText, parseProxyMessage } from '@executor/protocol';
+import { frameText, parseProxyOrClientMessage } from '@executor/protocol';
 
 import type { ExecutorBridge } from '@typings/bridge';
 import type { ProxyStatusChangeMessage, ProxyWelcomeMessage } from '@typings/protocol';
@@ -62,7 +62,7 @@ export const createProxyBridge = (log: (message: string) => void): ExecutorBridg
     if (ws !== undefined) return;
 
     try {
-      ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      ws = new WebSocket(`ws://127.0.0.1:${port}`, { 'perMessageDeflate': false });
 
       ws.on('open', () => {
         if (ws === undefined) return;
@@ -72,9 +72,10 @@ export const createProxyBridge = (log: (message: string) => void): ExecutorBridg
 
       ws.on('message', (data: Buffer | string) => {
         const raw = frameText(data);
-        const message = parseProxyMessage(raw);
-        if (message === undefined) return core.handleMessage(raw);
-        return handleProxyMessage(message);
+        const message = parseProxyOrClientMessage(raw);
+        if (message === undefined) return log('[bridge] Received invalid message');
+        if (message.type === 'proxyWelcome' || message.type === 'proxyStatusChange') return handleProxyMessage(message);
+        return core.handleParsedMessage(message);
       });
 
       ws.on('close', () => {
