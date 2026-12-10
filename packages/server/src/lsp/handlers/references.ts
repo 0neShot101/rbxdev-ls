@@ -1,4 +1,5 @@
 import { walk } from '@parser/visitor';
+import { getWordRangeAtPosition } from '@utils/position';
 
 import type { Chunk, Identifier } from '@typings/ast';
 import type { ReferenceLocation } from '@typings/handlers';
@@ -52,20 +53,8 @@ export const collectReferences = (chunk: Chunk): Map<string, ReferenceLocation[]
  * @param position - The LSP position (line and character).
  * @returns The word at the position, or undefined if none found.
  */
-export const getWordAtPosition = (content: string, position: Position): string | undefined => {
-  const lines = content.split('\n');
-  const line = lines[position.line];
-  if (line === undefined) return undefined;
-
-  let start = position.character;
-  let end = position.character;
-
-  while (start > 0 && /\w/.test(line[start - 1] ?? '')) start--;
-  while (end < line.length && /\w/.test(line[end] ?? '')) end++;
-
-  if (start === end) return undefined;
-  return line.slice(start, end);
-};
+export const getWordAtPosition = (content: string, position: Position): string | undefined =>
+  getWordRangeAtPosition(content, position.line, position.character)?.word;
 
 /** Registers the find references handler with the LSP connection. */
 export const setupReferencesHandler = (connection: Connection, documentManager: DocumentManager): void =>

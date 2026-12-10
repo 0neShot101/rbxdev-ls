@@ -1,8 +1,8 @@
 import { SemanticTokenModifiers, SemanticTokensBuilder, SemanticTokenTypes } from 'vscode-languageserver';
 
-import { walk } from '@parser/visitor';
+import { SourceRange } from '@parser/range';
 
-import type { Chunk, Identifier } from '@typings/ast';
+import type { Chunk, Expression, Identifier, NodeRange, Statement, TypeAnnotation } from '@typings/ast';
 import type { TokenInfo } from '@typings/handlers';
 import type { DocumentManager } from '@typings/lsp';
 import type {
@@ -216,36 +216,41 @@ const ROBLOX_CLASSES = new Set([
  */
 export const collectSemanticTokens = (chunk: Chunk): TokenInfo[] => {
   const tokens: TokenInfo[] = [];
+  const lines = chunk.range instanceof SourceRange ? chunk.range.lines : undefined;
   const parameterNames = new Set<string>();
   const localVariables = new Set<string>();
   const localFunctions = new Set<string>();
+  let unsortedCount = 0;
+  let prevLine = -1;
+  let prevChar = -1;
 
-  const addToken = (
-    node: { range: { start: { line: number; column: number } } },
-    length: number,
-    tokenType: number,
-    modifiers = 0,
-  ) =>
-    void tokens.push({
-      'line': node.range.start.line - 1,
-      'character': node.range.start.column - 1,
-      length,
-      tokenType,
-      modifiers,
-    });
+  const addToken = (range: NodeRange, length: number, tokenType: number, modifiers = 0): void => {
+    let line: number;
+    let character: number;
+    if (lines !== undefined && range instanceof SourceRange) {
+      const offset = range.startOffset;
+      line = lines.lineAt(offset) - 1;
+      character = offset - (lines.starts[line] ?? 0);
+    } else {
+      const start = range.start;
+      line = start.line - 1;
+      character = start.column - 1;
+    }
+    if (line < prevLine || (line === prevLine && character < prevChar)) unsortedCount++;
+    prevLine = line;
+    prevChar = character;
+    tokens.push({ line, character, length, tokenType, modifiers });
+  };
 
-  const classifyIdentifier = (ident: Identifier, isDeclaration: boolean, isMethodCall: boolean): void => {
+  const classifyIdentifier = (ident: Identifier, isDeclaration: boolean): void => {
     const name = ident.name;
     let tokenType = TOKEN_TYPE_VARIABLE;
     let modifiers = isDeclaration ? MOD_DECLARATION : 0;
 
     if (parameterNames.has(name)) tokenType = TOKEN_TYPE_PARAMETER;
     else if (localFunctions.has(name)) tokenType = TOKEN_TYPE_FUNCTION;
-    else if (isMethodCall) tokenType = TOKEN_TYPE_METHOD;
-    else if (BUILTIN_GLOBALS.has(name)) {
-      tokenType = TOKEN_TYPE_VARIABLE;
-      modifiers |= MOD_DEFAULT_LIBRARY;
-    } else if (ROBLOX_CLASSES.has(name)) {
+    else if (BUILTIN_GLOBALS.has(name)) modifiers |= MOD_DEFAULT_LIBRARY;
+    else if (ROBLOX_CLASSES.has(name)) {
       tokenType = TOKEN_TYPE_CLASS;
       modifiers |= MOD_DEFAULT_LIBRARY;
     } else if (name === 'Enum') {
@@ -253,113 +258,270 @@ export const collectSemanticTokens = (chunk: Chunk): TokenInfo[] => {
       modifiers |= MOD_DEFAULT_LIBRARY;
     }
 
-    addToken(ident, name.length, tokenType, modifiers);
+    addToken(ident.range, name.length, tokenType, modifiers);
   };
 
-  walk(chunk, {
-    'visitLocalDeclaration': node => {
-      if (node.isConst) addToken(node, 'const'.length, TOKEN_TYPE_KEYWORD);
+  const handleIdentifier = (ident: Identifier): void => {
+    if (localVariables.has(ident.name) || localFunctions.has(ident.name)) return;
+    classifyIdentifier(ident, false);
+  };
 
-      for (const name of node.names) {
-        localVariables.add(name.name);
-        classifyIdentifier(name, true, false);
-      }
-    },
+  const walkType = (type: TypeAnnotation): void => {
+    switch (type.kind) {
+      case 'TypeReference':
+        if (ROBLOX_CLASSES.has(type.name))
+          addToken(type.range, type.name.length, TOKEN_TYPE_CLASS, MOD_DEFAULT_LIBRARY);
+        else addToken(type.range, type.name.length, TOKEN_TYPE_TYPE, 0);
+        if (type.typeArgs !== undefined) for (const arg of type.typeArgs) walkType(arg);
+        break;
 
-    'visitLocalFunction': node => {
-      if (node.isConst) addToken(node, 'const'.length, TOKEN_TYPE_KEYWORD);
+      case 'FunctionType':
+        if (type.thisType !== undefined) walkType(type.thisType);
+        for (const param of type.params) walkType(param.type);
+        walkType(type.returnType);
+        break;
 
-      localFunctions.add(node.name.name);
-      addToken(node.name, node.name.name.length, TOKEN_TYPE_FUNCTION, MOD_DECLARATION);
-
-      for (const param of node.func.params)
-        if (param.name !== undefined) {
-          parameterNames.add(param.name.name);
-          addToken(param.name, param.name.name.length, TOKEN_TYPE_PARAMETER, MOD_DECLARATION);
+      case 'TableType':
+        for (const prop of type.properties) walkType(prop.type);
+        if (type.indexer !== undefined) {
+          walkType(type.indexer.keyType);
+          walkType(type.indexer.valueType);
         }
-    },
+        break;
 
-    'visitFunctionDeclaration': node => {
-      addToken(node.name.base, node.name.base.name.length, TOKEN_TYPE_FUNCTION, MOD_DECLARATION);
+      case 'UnionType':
+      case 'IntersectionType':
+        for (const t of type.types) walkType(t);
+        break;
 
-      for (const part of node.name.path) addToken(part, part.name.length, TOKEN_TYPE_PROPERTY);
+      case 'OptionalType':
+      case 'VariadicType':
+      case 'ParenthesizedType':
+        walkType(type.type);
+        break;
 
-      if (node.name.method !== undefined)
-        addToken(node.name.method, node.name.method.name.length, TOKEN_TYPE_METHOD, MOD_DECLARATION);
+      case 'TypeofType':
+        walkExpression(type.expression);
+        break;
+    }
+  };
 
-      for (const param of node.func.params)
-        if (param.name !== undefined) {
-          parameterNames.add(param.name.name);
-          addToken(param.name, param.name.name.length, TOKEN_TYPE_PARAMETER, MOD_DECLARATION);
+  const walkExpression = (expr: Expression): void => {
+    switch (expr.kind) {
+      case 'Identifier':
+        handleIdentifier(expr);
+        break;
+
+      case 'FunctionExpression':
+        for (const param of expr.params) {
+          if (param.name !== undefined) handleIdentifier(param.name);
+          if (param.type !== undefined) walkType(param.type);
         }
-    },
+        if (expr.returnType !== undefined) walkType(expr.returnType);
+        for (const stmt of expr.body) walkStatement(stmt);
+        break;
 
-    'visitTypeAlias': node => addToken(node.name, node.name.name.length, TOKEN_TYPE_TYPE, MOD_DECLARATION),
+      case 'TableExpression':
+        for (const field of expr.fields)
+          switch (field.kind) {
+            case 'TableFieldKey':
+              handleIdentifier(field.key);
+              walkExpression(field.value);
+              break;
+            case 'TableFieldIndex':
+              walkExpression(field.index);
+              walkExpression(field.value);
+              break;
+            case 'TableFieldValue':
+              walkExpression(field.value);
+              break;
+          }
+        break;
 
-    'visitIdentifier': node => {
-      if (localVariables.has(node.name) || localFunctions.has(node.name)) return;
-      classifyIdentifier(node, false, false);
-    },
+      case 'BinaryExpression':
+        walkExpression(expr.left);
+        walkExpression(expr.right);
+        break;
 
-    'visitMemberExpression': node => {
-      const propName = node.property.name;
+      case 'UnaryExpression':
+        walkExpression(expr.operand);
+        break;
 
-      if (node.object.kind === 'Identifier' && node.object.name === 'Enum')
-        return addToken(node.property, propName.length, TOKEN_TYPE_ENUM);
+      case 'CallExpression':
+        if (expr.callee.kind === 'Identifier') {
+          const name = expr.callee.name;
+          addToken(
+            expr.callee.range,
+            name.length,
+            TOKEN_TYPE_FUNCTION,
+            BUILTIN_GLOBALS.has(name) ? MOD_DEFAULT_LIBRARY : 0,
+          );
+        } else walkExpression(expr.callee);
+        for (const arg of expr.args) walkExpression(arg);
+        break;
 
-      if (
-        node.object.kind === 'MemberExpression' &&
-        node.object.object.kind === 'Identifier' &&
-        node.object.object.name === 'Enum'
-      )
-        return addToken(node.property, propName.length, TOKEN_TYPE_ENUM_MEMBER);
+      case 'MethodCallExpression':
+        addToken(expr.method.range, expr.method.name.length, TOKEN_TYPE_METHOD);
+        walkExpression(expr.object);
+        for (const arg of expr.args) walkExpression(arg);
+        break;
 
-      addToken(node.property, propName.length, TOKEN_TYPE_PROPERTY);
-    },
+      case 'IndexExpression':
+        walkExpression(expr.object);
+        walkExpression(expr.index);
+        break;
 
-    'visitMethodCallExpression': node => addToken(node.method, node.method.name.length, TOKEN_TYPE_METHOD),
-
-    'visitCallExpression': node => {
-      if (node.callee.kind === 'Identifier') {
-        const name = node.callee.name;
-        let modifiers = 0;
-
-        if (BUILTIN_GLOBALS.has(name)) modifiers |= MOD_DEFAULT_LIBRARY;
-
-        addToken(node.callee, name.length, TOKEN_TYPE_FUNCTION, modifiers);
+      case 'MemberExpression': {
+        const propName = expr.property.name;
+        if (expr.object.kind === 'Identifier' && expr.object.name === 'Enum')
+          addToken(expr.property.range, propName.length, TOKEN_TYPE_ENUM);
+        else if (
+          expr.object.kind === 'MemberExpression' &&
+          expr.object.object.kind === 'Identifier' &&
+          expr.object.object.name === 'Enum'
+        )
+          addToken(expr.property.range, propName.length, TOKEN_TYPE_ENUM_MEMBER);
+        else addToken(expr.property.range, propName.length, TOKEN_TYPE_PROPERTY);
+        walkExpression(expr.object);
+        break;
       }
-    },
 
-    'visitTypeReference': node => {
-      if (ROBLOX_CLASSES.has(node.name))
-        tokens.push({
-          'line': node.range.start.line - 1,
-          'character': node.range.start.column - 1,
-          'length': node.name.length,
-          'tokenType': TOKEN_TYPE_CLASS,
-          'modifiers': MOD_DEFAULT_LIBRARY,
-        });
-      else
-        tokens.push({
-          'line': node.range.start.line - 1,
-          'character': node.range.start.column - 1,
-          'length': node.name.length,
-          'tokenType': TOKEN_TYPE_TYPE,
-          'modifiers': 0,
-        });
-    },
+      case 'IfExpression':
+        walkExpression(expr.condition);
+        walkExpression(expr.thenExpr);
+        for (const clause of expr.elseifExprs) {
+          walkExpression(clause.condition);
+          walkExpression(clause.thenExpr);
+        }
+        walkExpression(expr.elseExpr);
+        break;
 
-    'visitForNumeric': node => addToken(node.variable, node.variable.name.length, TOKEN_TYPE_VARIABLE, MOD_DECLARATION),
+      case 'TypeCastExpression':
+        walkExpression(expr.expression);
+        walkType(expr.type);
+        break;
 
-    'visitForGeneric': node => {
-      for (const v of node.variables) addToken(v, v.name.length, TOKEN_TYPE_VARIABLE, MOD_DECLARATION);
-    },
-  });
+      case 'InterpolatedString':
+        for (const part of expr.parts) if (part.kind === 'InterpolatedExpression') walkExpression(part.expression);
+        break;
 
-  tokens.sort((a, b) => {
-    if (a.line !== b.line) return a.line - b.line;
-    return a.character - b.character;
-  });
+      case 'ParenthesizedExpression':
+        walkExpression(expr.expression);
+        break;
+    }
+  };
+
+  const walkStatement = (stmt: Statement): void => {
+    switch (stmt.kind) {
+      case 'LocalDeclaration':
+        if (stmt.isConst) addToken(stmt.range, 5, TOKEN_TYPE_KEYWORD);
+        for (const name of stmt.names) {
+          localVariables.add(name.name);
+          classifyIdentifier(name, true);
+        }
+        for (const type of stmt.types) if (type !== undefined) walkType(type);
+        for (const value of stmt.values) walkExpression(value);
+        break;
+
+      case 'LocalFunction':
+        if (stmt.isConst) addToken(stmt.range, 5, TOKEN_TYPE_KEYWORD);
+        localFunctions.add(stmt.name.name);
+        addToken(stmt.name.range, stmt.name.name.length, TOKEN_TYPE_FUNCTION, MOD_DECLARATION);
+        for (const param of stmt.func.params)
+          if (param.name !== undefined) {
+            parameterNames.add(param.name.name);
+            addToken(param.name.range, param.name.name.length, TOKEN_TYPE_PARAMETER, MOD_DECLARATION);
+          }
+        walkExpression(stmt.func);
+        break;
+
+      case 'FunctionDeclaration':
+        addToken(stmt.name.base.range, stmt.name.base.name.length, TOKEN_TYPE_FUNCTION, MOD_DECLARATION);
+        for (const part of stmt.name.path) addToken(part.range, part.name.length, TOKEN_TYPE_PROPERTY);
+        if (stmt.name.method !== undefined)
+          addToken(stmt.name.method.range, stmt.name.method.name.length, TOKEN_TYPE_METHOD, MOD_DECLARATION);
+        for (const param of stmt.func.params)
+          if (param.name !== undefined) {
+            parameterNames.add(param.name.name);
+            addToken(param.name.range, param.name.name.length, TOKEN_TYPE_PARAMETER, MOD_DECLARATION);
+          }
+        walkExpression(stmt.func);
+        break;
+
+      case 'Assignment':
+        for (const target of stmt.targets) walkExpression(target);
+        for (const value of stmt.values) walkExpression(value);
+        break;
+
+      case 'CompoundAssignment':
+        walkExpression(stmt.target);
+        walkExpression(stmt.value);
+        break;
+
+      case 'IfStatement':
+        walkExpression(stmt.condition);
+        for (const s of stmt.thenBody) walkStatement(s);
+        for (const clause of stmt.elseifClauses) {
+          walkExpression(clause.condition);
+          for (const s of clause.body) walkStatement(s);
+        }
+        if (stmt.elseBody !== undefined) for (const s of stmt.elseBody) walkStatement(s);
+        break;
+
+      case 'WhileStatement':
+        walkExpression(stmt.condition);
+        for (const s of stmt.body) walkStatement(s);
+        break;
+
+      case 'RepeatStatement':
+        for (const s of stmt.body) walkStatement(s);
+        walkExpression(stmt.condition);
+        break;
+
+      case 'ForNumeric':
+        addToken(stmt.variable.range, stmt.variable.name.length, TOKEN_TYPE_VARIABLE, MOD_DECLARATION);
+        walkExpression(stmt.start);
+        walkExpression(stmt.end);
+        if (stmt.step !== undefined) walkExpression(stmt.step);
+        for (const s of stmt.body) walkStatement(s);
+        break;
+
+      case 'ForGeneric':
+        for (const v of stmt.variables) addToken(v.range, v.name.length, TOKEN_TYPE_VARIABLE, MOD_DECLARATION);
+        for (const iter of stmt.iterators) walkExpression(iter);
+        for (const s of stmt.body) walkStatement(s);
+        break;
+
+      case 'DoStatement':
+        for (const s of stmt.body) walkStatement(s);
+        break;
+
+      case 'ReturnStatement':
+        for (const value of stmt.values) walkExpression(value);
+        break;
+
+      case 'TypeAlias':
+        addToken(stmt.name.range, stmt.name.name.length, TOKEN_TYPE_TYPE, MOD_DECLARATION);
+        walkType(stmt.type);
+        break;
+
+      case 'ExportStatement':
+        walkStatement(stmt.declaration);
+        break;
+
+      case 'CallStatement':
+        walkExpression(stmt.expression);
+        break;
+    }
+  };
+
+  for (const stmt of chunk.body) walkStatement(stmt);
+
+  if (unsortedCount > 0)
+    tokens.sort((a, b) => {
+      if (a.line !== b.line) return a.line - b.line;
+      return a.character - b.character;
+    });
 
   const uniqueTokens: TokenInfo[] = [];
   let lastLine = -1;
@@ -385,6 +547,7 @@ const buildSemanticTokens = (tokenInfos: TokenInfo[]): SemanticTokens => {
 };
 
 const tokenCache = new WeakMap<Chunk, TokenInfo[]>();
+const encodedTokenCache = new WeakMap<Chunk, SemanticTokens>();
 
 const cachedSemanticTokens = (ast: Chunk): TokenInfo[] => {
   const cached = tokenCache.get(ast);
@@ -395,13 +558,22 @@ const cachedSemanticTokens = (ast: Chunk): TokenInfo[] => {
   return tokens;
 };
 
+const cachedEncodedSemanticTokens = (ast: Chunk): SemanticTokens => {
+  const cached = encodedTokenCache.get(ast);
+  if (cached !== undefined) return cached;
+
+  const encoded = buildSemanticTokens(cachedSemanticTokens(ast));
+  encodedTokenCache.set(ast, encoded);
+  return encoded;
+};
+
 /** Provides enhanced syntax highlighting by classifying tokens based on their semantic meaning. */
 export const setupSemanticTokensHandler = (connection: Connection, documentManager: DocumentManager): void => {
   connection.languages.semanticTokens.on((params: SemanticTokensParams): SemanticTokens => {
     const document = documentManager.getDocument(params.textDocument.uri);
     if (document === undefined || document.ast === undefined) return { 'data': [] };
 
-    return buildSemanticTokens(cachedSemanticTokens(document.ast));
+    return cachedEncodedSemanticTokens(document.ast);
   });
 
   connection.languages.semanticTokens.onRange((params: SemanticTokensRangeParams): SemanticTokens => {
@@ -412,8 +584,21 @@ export const setupSemanticTokensHandler = (connection: Connection, documentManag
     const startLine = params.range.start.line;
     const endLine = params.range.end.line;
 
-    const filtered = allTokens.filter(token => token.line >= startLine && token.line <= endLine);
+    let low = 0;
+    let high = allTokens.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const item = allTokens[mid];
+      if (item !== undefined && item.line < startLine) low = mid + 1;
+      else high = mid;
+    }
 
-    return buildSemanticTokens(filtered);
+    const builder = new SemanticTokensBuilder();
+    for (let i = low; i < allTokens.length; i++) {
+      const token = allTokens[i];
+      if (token === undefined || token.line > endLine) break;
+      builder.push(token.line, token.character, token.length, token.tokenType, token.modifiers);
+    }
+    return builder.build();
   });
 };

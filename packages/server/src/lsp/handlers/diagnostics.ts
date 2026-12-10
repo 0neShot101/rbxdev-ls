@@ -24,6 +24,8 @@ const convertTags = (tags: TypeDiagnostic['tags']): DiagnosticTag[] | undefined 
   return lspTags.length > 0 ? lspTags : undefined;
 };
 
+const PROPERTY_NOT_FOUND_PATTERN = /property '(\w+)' not found/i;
+
 const findChildInTree = (node: GameTreeNode, name: string): boolean => {
   if (node.children === undefined) return false;
   for (const child of node.children) {
@@ -34,14 +36,10 @@ const findChildInTree = (node: GameTreeNode, name: string): boolean => {
 };
 
 const existsInLiveGameTree = (propertyName: string, liveGameModel: LiveGameModel): boolean => {
-  if (liveGameModel.isConnected === false) return false;
-  if (liveGameModel.services.size === 0) return false;
+  if (liveGameModel.isConnected === false || liveGameModel.services.size === 0) return false;
+  if (liveGameModel.hasDescendantName !== undefined) return liveGameModel.hasDescendantName(propertyName);
 
-  for (const [, service] of liveGameModel.services) {
-    if (service.children !== undefined)
-      for (const child of service.children) if (child.name === propertyName) return true;
-    if (findChildInTree(service, propertyName)) return true;
-  }
+  for (const service of liveGameModel.services.values()) if (findChildInTree(service, propertyName)) return true;
 
   return false;
 };
@@ -81,19 +79,13 @@ export const publishDiagnostics = (
   liveGameModel?: LiveGameModel,
 ): void => {
   const allDiagnostics = [...parsed.parseErrors, ...parsed.typeErrors];
-
-  connection.console.log(
-    `[diag v5] Publishing ${allDiagnostics.length} diagnostics, liveGameModel connected: ${liveGameModel?.isConnected}, services: ${liveGameModel?.services.size}`,
-  );
-
   const filteredDiagnostics: TypeDiagnostic[] = [];
+
   for (let i = 0; i < allDiagnostics.length; i++) {
     const diag = allDiagnostics[i];
     if (diag === undefined) continue;
 
-    connection.console.log(`[diag v5] #${i}: ${diag.message}`);
-
-    const propertyMatch = diag.message.match(/property '(\w+)' not found/i);
+    const propertyMatch = diag.message.match(PROPERTY_NOT_FOUND_PATTERN);
     if (propertyMatch === null) {
       filteredDiagnostics.push(diag);
       continue;
@@ -105,18 +97,10 @@ export const publishDiagnostics = (
       continue;
     }
 
-    connection.console.log(`[diag v5] Checking '${propertyName}' in live game tree`);
+    if (liveGameModel !== undefined && existsInLiveGameTree(propertyName, liveGameModel)) continue;
 
-    if (liveGameModel !== undefined && existsInLiveGameTree(propertyName, liveGameModel)) {
-      connection.console.log(`[diag v5] SUPPRESSING '${propertyName}'`);
-      continue;
-    }
-
-    connection.console.log(`[diag v5] KEEPING '${propertyName}'`);
     filteredDiagnostics.push(diag);
   }
-
-  connection.console.log(`[diag v5] Result: ${filteredDiagnostics.length} diagnostics after filter`);
 
   const lspDiagnostics = filteredDiagnostics.map(convertDiagnostic);
 

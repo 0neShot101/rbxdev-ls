@@ -1,3 +1,6 @@
+import { SourceRange, rangeEndOffset, rangeStartOffset } from '@parser/range';
+import { getLineStartOffset } from '@utils/position';
+
 import type { LocalBinding, Scope, Symbol } from '@typings/environment';
 import type { ParsedDocument } from '@typings/lsp';
 import type { Position } from 'vscode-languageserver';
@@ -22,17 +25,21 @@ export const getVisibleLocals = (document: ParsedDocument, position: Position): 
     return symbols;
   }
 
-  const lines = document.content.split('\n');
-  let offset = position.character;
+  if (environment.localBindings.length === 0) return symbols;
 
-  for (let line = 0; line < position.line; line++) offset += (lines[line]?.length ?? 0) + 1;
-
+  const astRange = document.ast?.range;
+  const lineStart =
+    astRange instanceof SourceRange
+      ? position.line <= 0
+        ? 0
+        : (astRange.lines.starts[position.line] ?? document.content.length)
+      : getLineStartOffset(document.content, position.line);
+  const offset = lineStart + position.character;
   const selected = new Map<string, LocalBinding>();
   const depths = new Map<string, number>();
-
   for (const binding of environment.localBindings) {
     const declaration = binding.declaration;
-    const namesDeclaration = declaration.start.offset <= offset && offset < declaration.end.offset;
+    const namesDeclaration = rangeStartOffset(declaration) <= offset && offset < rangeEndOffset(declaration);
 
     if (binding.visibleFrom.offset > offset && namesDeclaration === false) continue;
 
@@ -42,15 +49,13 @@ export const getVisibleLocals = (document: ParsedDocument, position: Position): 
 
     while (scope !== undefined) {
       const range = scope.range;
-
-      if (
-        range !== undefined &&
-        (offset < range.start.offset ||
-          offset > range.end.offset ||
-          (offset === range.end.offset && offset !== document.content.length))
-      ) {
-        visible = false;
-        break;
+      if (range !== undefined) {
+        const rangeStart = rangeStartOffset(range);
+        const rangeEnd = rangeEndOffset(range);
+        if (offset < rangeStart || offset > rangeEnd || (offset === rangeEnd && offset !== document.content.length)) {
+          visible = false;
+          break;
+        }
       }
 
       depth++;

@@ -1,9 +1,10 @@
 import { walkExpression, walkStatement } from '@parser/visitor';
+import { getWordRangeAtPosition } from '@utils/position';
 
 import type { Chunk, Expression, Identifier, Statement } from '@typings/ast';
 import type { ReferenceLocation, ScopeEntry } from '@typings/handlers';
 import type { DocumentManager } from '@typings/lsp';
-import type { Connection, LinkedEditingRangeParams, LinkedEditingRanges, Position } from 'vscode-languageserver';
+import type { Connection, LinkedEditingRangeParams, LinkedEditingRanges } from 'vscode-languageserver';
 
 const toRef = (ident: Identifier): ReferenceLocation => ({
   'line': ident.range.start.line - 1,
@@ -135,28 +136,13 @@ export const collectScopedReferences = (chunk: Chunk): ScopeEntry[] => {
   return entries;
 };
 
-const getWordAtPosition = (content: string, position: Position): string | undefined => {
-  const lines = content.split('\n');
-  const line = lines[position.line];
-  if (line === undefined) return undefined;
-
-  let start = position.character;
-  let end = position.character;
-
-  while (start > 0 && /\w/.test(line[start - 1] ?? '')) start--;
-  while (end < line.length && /\w/.test(line[end] ?? '')) end++;
-
-  if (start === end) return undefined;
-  return line.slice(start, end);
-};
-
 /** Provides linked editing ranges for simultaneous identifier renaming within the same scope. */
 export const setupLinkedEditingRangeHandler = (connection: Connection, documentManager: DocumentManager): void =>
   void connection.languages.onLinkedEditingRange((params: LinkedEditingRangeParams): LinkedEditingRanges | null => {
     const document = documentManager.getDocument(params.textDocument.uri);
     if (document === undefined || document.ast === undefined) return null;
 
-    const word = getWordAtPosition(document.content, params.position);
+    const word = getWordRangeAtPosition(document.content, params.position.line, params.position.character)?.word;
     if (word === undefined) return null;
 
     const entries = collectScopedReferences(document.ast);

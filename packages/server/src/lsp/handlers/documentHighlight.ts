@@ -1,11 +1,12 @@
 import { DocumentHighlightKind } from 'vscode-languageserver';
 
 import { walk } from '@parser/visitor';
+import { getWordRangeAtPosition } from '@utils/position';
 
 import type { Chunk, Identifier } from '@typings/ast';
 import type { HighlightLocation } from '@typings/handlers';
 import type { DocumentManager } from '@typings/lsp';
-import type { Connection, DocumentHighlight, DocumentHighlightParams, Position } from 'vscode-languageserver';
+import type { Connection, DocumentHighlight, DocumentHighlightParams } from 'vscode-languageserver';
 
 /**
  * Collects all identifier occurrences in the AST with read/write classification.
@@ -61,28 +62,13 @@ export const collectHighlights = (chunk: Chunk): Map<string, HighlightLocation[]
   return highlights;
 };
 
-const getWordAtPosition = (content: string, position: Position): string | undefined => {
-  const lines = content.split('\n');
-  const line = lines[position.line];
-  if (line === undefined) return undefined;
-
-  let start = position.character;
-  let end = position.character;
-
-  while (start > 0 && /\w/.test(line[start - 1] ?? '')) start--;
-  while (end < line.length && /\w/.test(line[end] ?? '')) end++;
-
-  if (start === end) return undefined;
-  return line.slice(start, end);
-};
-
 /** Highlights all occurrences of the symbol under cursor with read/write distinction. */
 export const setupDocumentHighlightHandler = (connection: Connection, documentManager: DocumentManager): void =>
   void connection.onDocumentHighlight((params: DocumentHighlightParams): DocumentHighlight[] => {
     const document = documentManager.getDocument(params.textDocument.uri);
     if (document === undefined || document.ast === undefined) return [];
 
-    const word = getWordAtPosition(document.content, params.position);
+    const word = getWordRangeAtPosition(document.content, params.position.line, params.position.character)?.word;
     if (word === undefined) return [];
 
     const highlights = collectHighlights(document.ast);

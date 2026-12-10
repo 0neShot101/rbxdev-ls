@@ -71,36 +71,88 @@ const formatWithStyLuaRange = (code: string, rangeStart: number, rangeEnd: numbe
     process.stdin.end();
   });
 
+const INDENT_CACHE: string[] = [''];
+
+const getIndent = (level: number): string => {
+  const cached = INDENT_CACHE[level];
+  if (cached !== undefined) return cached;
+  const indentStr = '\t'.repeat(level);
+  INDENT_CACHE[level] = indentStr;
+  return indentStr;
+};
+
+const isWordCharCode = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+
+const isWhitespaceCode = (code: number): boolean => code === 32 || code === 9 || (code >= 11 && code <= 13);
+
+const startsWithKeyword = (text: string, keyword: string): boolean =>
+  text.startsWith(keyword) &&
+  (text.length === keyword.length || isWordCharCode(text.charCodeAt(keyword.length)) === false);
+
+const startsWithConstFunction = (text: string): boolean => {
+  if (startsWithKeyword(text, 'const') === false || text.length <= 5) return false;
+  let index = 5;
+  if (isWhitespaceCode(text.charCodeAt(index)) === false) return false;
+  while (index < text.length && isWhitespaceCode(text.charCodeAt(index))) index++;
+  return (
+    text.startsWith('function', index) &&
+    (text.length === index + 8 || isWordCharCode(text.charCodeAt(index + 8)) === false)
+  );
+};
+
+const classifyLineKeywords = (trimmed: string): number => {
+  const first = trimmed.charCodeAt(0);
+  switch (first) {
+    case 99:
+      return startsWithConstFunction(trimmed) ? 1 : 0;
+    case 100:
+      return startsWithKeyword(trimmed, 'do') ? 1 : 0;
+    case 101:
+      if (startsWithKeyword(trimmed, 'else') || startsWithKeyword(trimmed, 'elseif')) return 2;
+      return startsWithKeyword(trimmed, 'end') ? -1 : 0;
+    case 102:
+      return startsWithKeyword(trimmed, 'function') || startsWithKeyword(trimmed, 'for') ? 1 : 0;
+    case 105:
+      return startsWithKeyword(trimmed, 'if') ? 1 : 0;
+    case 114:
+      return startsWithKeyword(trimmed, 'repeat') ? 1 : 0;
+    case 117:
+      return startsWithKeyword(trimmed, 'until') ? -1 : 0;
+    case 119:
+      return startsWithKeyword(trimmed, 'while') ? 1 : 0;
+    default:
+      return 0;
+  }
+};
+
 /** Formats Luau code using basic indentation rules as a fallback when StyLua is unavailable. */
 export const basicFormat = (code: string): string => {
   const lines = code.split('\n');
-  const result: string[] = [];
+  const count = lines.length;
+  const result = new Array<string>(count);
   let indent = 0;
-  const indentStr = '\t';
 
-  const increaseIndent = /^\s*(const\s+function|function|if|for|while|repeat|do)\b/;
-  const decreaseIndent = /^\s*(end|else|elseif|until)\b/;
-  const decreaseIncrease = /^\s*(else|elseif)\b/;
-
-  for (const line of lines) {
+  for (let i = 0; i < count; i++) {
+    const line = lines[i];
+    if (line === undefined) {
+      result[i] = '';
+      continue;
+    }
     const trimmed = line.trim();
-
     if (trimmed.length === 0) {
-      result.push('');
+      result[i] = '';
       continue;
     }
 
-    if (decreaseIndent.test(trimmed)) indent = Math.max(0, indent - 1);
+    const kind = classifyLineKeywords(trimmed);
+    if ((kind < 0 || kind === 2) && indent > 0) indent--;
 
-    result.push(indentStr.repeat(indent) + trimmed);
+    result[i] = getIndent(indent) + trimmed;
 
-    if (increaseIndent.test(trimmed) && trimmed.includes(' end') === false) indent++;
-
-    if (decreaseIncrease.test(trimmed)) indent++;
-
-    if (trimmed.endsWith('end') && trimmed.includes('function')) {
-      /* noop */
-    }
+    if (kind === 1) {
+      if (trimmed.includes(' end') === false) indent++;
+    } else if (kind === 2) indent++;
   }
 
   return result.join('\n');
@@ -134,8 +186,9 @@ export const setupFormattingHandler = (
 
     if (formattedText === originalText) return [];
 
-    const lineCount = originalText.split('\n').length;
-    const lastLine = originalText.split('\n')[lineCount - 1] ?? '';
+    const lines = originalText.split('\n');
+    const lineCount = lines.length;
+    const lastLine = lines[lineCount - 1] ?? '';
 
     return [
       {
@@ -172,8 +225,8 @@ export const setupFormattingHandler = (
 
       const formatted = await formatWithStyLuaRange(originalText, rangeStart, rangeEnd);
       if (formatted !== undefined && formatted !== originalText) {
-        const lineCount = originalText.split('\n').length;
-        const lastLine = originalText.split('\n')[lineCount - 1] ?? '';
+        const lineCount = lines.length;
+        const lastLine = lines[lineCount - 1] ?? '';
         return [
           {
             'range': {

@@ -3,7 +3,12 @@ import { CompletionItemKind, CompletionItemTag, InsertTextFormat, MarkupKind } f
 import { COMMON_CHILDREN } from '@definitions/commonChildren';
 import { resolveExpressionType, resolveTypeReference } from '@lsp/handlers/completion/expression';
 import { formatFunctionDetail, formatFunctionSnippet, typeToCompletionKind } from '@lsp/handlers/completion/format';
-import { debugLog, traceVarExpression, VARIABLE_NAME_HINTS } from '@lsp/handlers/completion/inference';
+import {
+  DEBUG_COMPLETION,
+  debugLog,
+  traceVarExpression,
+  VARIABLE_NAME_HINTS,
+} from '@lsp/handlers/completion/inference';
 import { getLiveGameTreeCompletions, getLiveGameTreeNodeType } from '@lsp/handlers/completion/live';
 import { extractExpressionChain, parseGameTreePath } from '@lsp/handlers/completion/paths';
 
@@ -14,10 +19,10 @@ import type { CompletionItem, CompletionList } from 'vscode-languageserver';
 
 const getTableCompletions = (table: TableType, prefix: string): CompletionItem[] => {
   const items: CompletionItem[] = [];
+  const lowerPrefix = prefix.toLowerCase();
 
   for (const [name, prop] of table.properties) {
-    if (prefix !== '' && name.toLowerCase().startsWith(prefix.toLowerCase()) === false) continue;
-
+    if (lowerPrefix !== '' && name.toLowerCase().startsWith(lowerPrefix) === false) continue;
     const item: CompletionItem = {
       'label': name,
       'kind': typeToCompletionKind(prop.type),
@@ -67,63 +72,64 @@ const getClassCompletions = (
 ): CompletionItem[] => {
   const items: CompletionItem[] = [];
   const addedNames = new Set<string>();
+  const lowerPrefix = prefix.toLowerCase();
+  let currentClass: ClassType | undefined = cls;
 
-  for (const [name, prop] of cls.properties) {
-    if (prefix !== '' && name.toLowerCase().startsWith(prefix.toLowerCase()) === false) continue;
+  while (currentClass !== undefined) {
+    const isInherited = currentClass !== cls;
 
-    const item: CompletionItem = {
-      'label': name,
-      'kind': typeToCompletionKind(prop.type),
-    };
+    for (const [name, prop] of currentClass.properties) {
+      if (isInherited && addedNames.has(name)) continue;
+      if (lowerPrefix !== '' && name.toLowerCase().startsWith(lowerPrefix) === false) continue;
 
-    if (prop.type.kind === 'Function') {
-      item.detail = formatFunctionDetail(prop.type);
-      item.insertText = formatFunctionSnippet(name, prop.type);
-      item.insertTextFormat = InsertTextFormat.Snippet;
-    }
+      const item: CompletionItem = {
+        'label': name,
+        'kind': typeToCompletionKind(prop.type),
+      };
 
-    if (prop.deprecated === true) {
-      item.tags = [CompletionItemTag.Deprecated];
-      if (prop.deprecationMessage !== undefined) item.detail = `(deprecated) ${prop.deprecationMessage}`;
-      else item.detail = '(deprecated)';
-    }
-
-    item.data = { 'resolve': 'member', 'class': cls.name, 'member': name };
-
-    items.push(item);
-    addedNames.add(name);
-  }
-
-  for (const [name, method] of cls.methods) {
-    if (prefix !== '' && name.toLowerCase().startsWith(prefix.toLowerCase()) === false) continue;
-
-    const item: CompletionItem = {
-      'label': name,
-      'kind': CompletionItemKind.Method,
-      'detail': formatFunctionDetail(method.func),
-      'insertText': formatFunctionSnippet(name, method.func),
-      'insertTextFormat': InsertTextFormat.Snippet,
-    };
-
-    if (method.deprecated === true) {
-      item.tags = [CompletionItemTag.Deprecated];
-      if (method.deprecationMessage !== undefined) item.detail = `(deprecated) ${method.deprecationMessage}`;
-      else item.detail = '(deprecated)';
-    }
-
-    item.data = { 'resolve': 'member', 'class': cls.name, 'member': name };
-
-    items.push(item);
-    addedNames.add(name);
-  }
-
-  if (cls.superclass !== undefined) {
-    const inherited = getClassCompletions(cls.superclass, prefix, useColon, documentManager);
-    for (const item of inherited)
-      if (addedNames.has(item.label) === false) {
-        items.push(item);
-        addedNames.add(item.label);
+      if (prop.type.kind === 'Function') {
+        item.detail = formatFunctionDetail(prop.type);
+        item.insertText = formatFunctionSnippet(name, prop.type);
+        item.insertTextFormat = InsertTextFormat.Snippet;
       }
+
+      if (prop.deprecated === true) {
+        item.tags = [CompletionItemTag.Deprecated];
+        if (prop.deprecationMessage !== undefined) item.detail = `(deprecated) ${prop.deprecationMessage}`;
+        else item.detail = '(deprecated)';
+      }
+
+      item.data = { 'resolve': 'member', 'class': currentClass.name, 'member': name };
+
+      items.push(item);
+      addedNames.add(name);
+    }
+
+    for (const [name, method] of currentClass.methods) {
+      if (isInherited && addedNames.has(name)) continue;
+      if (lowerPrefix !== '' && name.toLowerCase().startsWith(lowerPrefix) === false) continue;
+
+      const item: CompletionItem = {
+        'label': name,
+        'kind': CompletionItemKind.Method,
+        'detail': formatFunctionDetail(method.func),
+        'insertText': formatFunctionSnippet(name, method.func),
+        'insertTextFormat': InsertTextFormat.Snippet,
+      };
+
+      if (method.deprecated === true) {
+        item.tags = [CompletionItemTag.Deprecated];
+        if (method.deprecationMessage !== undefined) item.detail = `(deprecated) ${method.deprecationMessage}`;
+        else item.detail = '(deprecated)';
+      }
+
+      item.data = { 'resolve': 'member', 'class': currentClass.name, 'member': name };
+
+      items.push(item);
+      addedNames.add(name);
+    }
+
+    currentClass = currentClass.superclass;
   }
 
   if (useColon === false && documentManager !== undefined) {
@@ -137,7 +143,7 @@ const getClassCompletions = (
     const commonChildren = getCommonChildrenForClass(cls.name, getSuperclass);
     for (const [childName, childTypeName] of commonChildren) {
       if (addedNames.has(childName)) continue;
-      if (prefix !== '' && childName.toLowerCase().startsWith(prefix.toLowerCase()) === false) continue;
+      if (lowerPrefix !== '' && childName.toLowerCase().startsWith(lowerPrefix) === false) continue;
 
       items.push({
         'label': childName,
@@ -162,7 +168,7 @@ export const completeMembers = async (context: MemberContext): Promise<Completio
   const liveGameModel = executorBridge.liveGameModel;
 
   const chainInfo = extractExpressionChain(beforeCursor);
-  log(`chainInfo: ${JSON.stringify(chainInfo)}`);
+  if (DEBUG_COMPLETION) log(`chainInfo: ${JSON.stringify(chainInfo)}`);
   if (chainInfo !== null && chainInfo !== undefined) {
     let gameTreePath = parseGameTreePath(chainInfo.expression);
 
@@ -173,16 +179,17 @@ export const completeMembers = async (context: MemberContext): Promise<Completio
         if (tracedExpr !== undefined) {
           const fullExpr = chainInfo.expression.replace(traceFirst, tracedExpr);
           gameTreePath = parseGameTreePath(fullExpr) ?? undefined;
-          log(`Traced '${traceFirst}' → '${tracedExpr}', gameTreePath: ${JSON.stringify(gameTreePath)}`);
+          if (DEBUG_COMPLETION)
+            log(`Traced '${traceFirst}' → '${tracedExpr}', gameTreePath: ${JSON.stringify(gameTreePath)}`);
         }
       }
     }
 
-    log(`gameTreePath: ${JSON.stringify(gameTreePath)}`);
+    if (DEBUG_COMPLETION) log(`gameTreePath: ${JSON.stringify(gameTreePath)}`);
 
     let resolvedType = resolveExpressionType(chainInfo.expression, documentManager, document, content, log, uri);
-    log(`resolvedType: ${resolvedType?.kind}${resolvedType?.kind === 'Class' ? ` (${resolvedType.name})` : ''}`);
-
+    if (DEBUG_COMPLETION)
+      log(`resolvedType: ${resolvedType?.kind}${resolvedType?.kind === 'Class' ? ` (${resolvedType.name})` : ''}`);
     if (resolvedType !== undefined && resolvedType.kind === 'TypeReference')
       resolvedType = resolveTypeReference(resolvedType, documentManager);
 
@@ -197,7 +204,7 @@ export const completeMembers = async (context: MemberContext): Promise<Completio
 
         if (gameTreePath !== undefined && chainInfo.isMethodAccess === false) {
           const liveItems = getLiveGameTreeCompletions(gameTreePath, chainInfo.prefix, liveGameModel);
-          log(`liveItems count: ${liveItems.length}`);
+          if (DEBUG_COMPLETION) log(`liveItems count: ${liveItems.length}`);
 
           const seenNames = new Set(liveItems.map(i => i.label));
           const uniqueClassItems = classItems.filter(i => seenNames.has(i.label) === false);
@@ -281,9 +288,10 @@ export const completeMembers = async (context: MemberContext): Promise<Completio
               .join('\n');
 
             const execResult = await executorBridge.execute(inspectScript);
-            log(
-              `Bridge exec result: success=${execResult.success}, result=${execResult.result ?? 'undefined'}, error=${execResult.error?.message ?? 'none'}`,
-            );
+            if (DEBUG_COMPLETION)
+              log(
+                `Bridge exec result: success=${execResult.success}, result=${execResult.result ?? 'undefined'}, error=${execResult.error?.message ?? 'none'}`,
+              );
             if (execResult.success && execResult.result !== undefined) {
               const members: Record<string, string> = JSON.parse(execResult.result);
               const items: CompletionItem[] = [];
@@ -305,9 +313,10 @@ export const completeMembers = async (context: MemberContext): Promise<Completio
 
     if (gameTreePath !== undefined) {
       const liveNodeType = getLiveGameTreeNodeType(gameTreePath, liveGameModel, documentManager);
-      log(
-        `liveNodeType: ${liveNodeType?.kind ?? 'undefined'}${liveNodeType?.kind === 'Class' ? ` (${liveNodeType.name})` : ''}`,
-      );
+      if (DEBUG_COMPLETION)
+        log(
+          `liveNodeType: ${liveNodeType?.kind ?? 'undefined'}${liveNodeType?.kind === 'Class' ? ` (${liveNodeType.name})` : ''}`,
+        );
 
       if (liveNodeType !== undefined) {
         const classItems = getClassCompletions(

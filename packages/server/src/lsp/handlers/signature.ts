@@ -2,6 +2,7 @@ import { MarkupKind } from 'vscode-languageserver';
 
 import { typeToString } from '@analyzer/values';
 import { getVisibleLocals } from '@lsp/handlers/lexical';
+import { getLineAt } from '@utils/position';
 
 import type { Symbol } from '@typings/environment';
 import type { DocComment } from '@typings/parser';
@@ -117,8 +118,7 @@ export const findFunctionCall = (
   line: number,
   character: number,
 ): { name: string; argStart: number } | undefined => {
-  const lines = content.split('\n');
-  const lineContent = lines[line];
+  const lineContent = getLineAt(content, line);
   if (lineContent === undefined) return undefined;
 
   const beforeCursor = lineContent.slice(0, character);
@@ -175,8 +175,7 @@ export const setupSignatureHelpHandler = (connection: Connection, documentManage
 
     const signature = createSignatureInfo(call.name, symbol.type, symbol.docComment);
 
-    const lines = document.content.split('\n');
-    const lineContent = lines[params.position.line];
+    const lineContent = getLineAt(document.content, params.position.line);
     if (lineContent === undefined) return null;
 
     const argsText = lineContent.slice(call.argStart, params.position.character);
