@@ -15,7 +15,7 @@
   },
   "type": "module",
   "scripts": {
-    "build": "bun build src/index.ts src/exports.ts --outdir dist --target node",
+    "build": "bun build src/index.ts src/exports.ts --outdir dist --target node --minify",
     "start": "bun dist/index.js",
     "dev": "bun --watch src/index.ts",
     "clean": "rm -rf dist",
