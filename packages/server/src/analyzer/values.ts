@@ -40,6 +40,9 @@ export const BufferType: PrimitiveType = { 'kind': 'Primitive', 'name': 'buffer'
 /** The Luau vector primitive type. */
 export const VectorType: PrimitiveType = { 'kind': 'Primitive', 'name': 'vector' };
 
+/** Empty read-only property map shared by array, dictionary, and empty tables. */
+export const EMPTY_PROPERTIES: ReadonlyMap<string, PropertyType> = new Map();
+const EMPTY_TYPE_PARAMS: ReadonlyArray<TypeParameterDef> = [];
 /** Creates a string literal type representing an exact string value. */
 export const createStringLiteral = (value: string): StringLiteralType => ({
   'kind': 'Literal',
@@ -80,7 +83,7 @@ export const createFunctionType = (
 ): FunctionType => {
   const result: Mutable<FunctionType> = {
     'kind': 'Function',
-    'typeParams': options?.typeParams ?? [],
+    'typeParams': options?.typeParams ?? EMPTY_TYPE_PARAMS,
     'thisType': options?.thisType,
     params,
     returnType,
@@ -92,6 +95,46 @@ export const createFunctionType = (
 
   return result;
 };
+
+class LazyTableType implements TableType {
+  readonly kind = 'Table';
+  readonly indexer: TableIndexer | undefined;
+  readonly metatable: TableType | undefined;
+  readonly isArray: boolean;
+  private build: (() => ReadonlyMap<string, PropertyType>) | undefined;
+  private cached: ReadonlyMap<string, PropertyType> | undefined;
+
+  constructor(
+    build: () => ReadonlyMap<string, PropertyType>,
+    indexer?: TableIndexer,
+    metatable?: TableType,
+    isArray = false,
+  ) {
+    this.build = build;
+    this.indexer = indexer;
+    this.metatable = metatable;
+    this.isArray = isArray;
+  }
+
+  get properties(): ReadonlyMap<string, PropertyType> {
+    if (this.cached === undefined) {
+      const factory = this.build;
+      this.build = undefined;
+      this.cached = factory !== undefined ? factory() : EMPTY_PROPERTIES;
+    }
+    return this.cached;
+  }
+}
+
+/** Creates a table type whose property map is built lazily on first access. */
+export const createLazyTableType = (
+  build: () => ReadonlyMap<string, PropertyType>,
+  options?: {
+    indexer?: TableIndexer;
+    metatable?: TableType;
+    isArray?: boolean;
+  },
+): TableType => new LazyTableType(build, options?.indexer, options?.metatable, options?.isArray ?? false);
 
 /** Creates a table type with the given properties. */
 export const createTableType = (
@@ -109,10 +152,18 @@ export const createTableType = (
   'isArray': options?.isArray ?? false,
 });
 
+/** Lazily merges properties from `extra` onto `base`, preserving `base`'s indexer, metatable, and array flag without mutating either table. */
+export const extendTableType = (base: TableType, extra: TableType): TableType =>
+  new LazyTableType(
+    () => new Map([...base.properties, ...extra.properties]),
+    base.indexer,
+    base.metatable,
+    base.isArray,
+  );
 /** Creates an array type with the given element type. */
 export const createArrayType = (elementType: LuauType): TableType => ({
   'kind': 'Table',
-  'properties': new Map(),
+  'properties': EMPTY_PROPERTIES,
   'indexer': { 'keyType': NumberType, 'valueType': elementType },
   'metatable': undefined,
   'isArray': true,
@@ -121,7 +172,7 @@ export const createArrayType = (elementType: LuauType): TableType => ({
 /** Creates a dictionary type with the given key and value types. */
 export const createDictionaryType = (keyType: LuauType, valueType: LuauType): TableType => ({
   'kind': 'Table',
-  'properties': new Map(),
+  'properties': EMPTY_PROPERTIES,
   'indexer': { keyType, valueType },
   'metatable': undefined,
   'isArray': false,
@@ -179,9 +230,27 @@ const dedupKey = (type: LuauType): string | undefined => {
 };
 
 const dedupeTypes = (types: ReadonlyArray<LuauType>, skipKind: 'Never' | 'Unknown'): LuauType[] => {
+  const unique: LuauType[] = [];
+
+  if (types.length <= 4) {
+    for (let i = 0; i < types.length; i++) {
+      const t = types[i];
+      if (t === undefined || t.kind === skipKind) continue;
+      let duplicate = false;
+      for (let j = 0; j < unique.length; j++) {
+        const u = unique[j];
+        if (u !== undefined && (u === t || typesEqual(t, u))) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (duplicate === false) unique.push(t);
+    }
+    return unique;
+  }
+
   const seen = new Set<string>();
   const complex: LuauType[] = [];
-  const unique: LuauType[] = [];
 
   for (const t of types) {
     if (t.kind === skipKind) continue;
@@ -194,7 +263,15 @@ const dedupeTypes = (types: ReadonlyArray<LuauType>, skipKind: 'Never' | 'Unknow
       continue;
     }
 
-    if (complex.some(u => typesEqual(t, u))) continue;
+    let duplicate = false;
+    for (let j = 0; j < complex.length; j++) {
+      const u = complex[j];
+      if (u !== undefined && typesEqual(t, u)) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
     complex.push(t);
     unique.push(t);
   }
@@ -208,18 +285,34 @@ export const createUnionType = (types: ReadonlyArray<LuauType>): LuauType => {
   if (first === undefined) return NeverType;
   if (types.length === 1) return first;
 
+  if (types.length === 2) {
+    const second = types[1];
+    if (second !== undefined && first.kind !== 'Union' && second.kind !== 'Union') {
+      if (first.kind === 'Never') return second;
+      if (second.kind === 'Never') return first;
+      if (first.kind === 'Any' || second.kind === 'Any') return AnyType;
+      if (first === second || typesEqual(first, second)) return first;
+      return { 'kind': 'Union', 'types': [first, second] };
+    }
+  }
+
   const flattened: LuauType[] = [];
   for (const t of types)
-    if (t.kind === 'Union') flattened.push(...t.types);
-    else flattened.push(t);
+    if (t.kind === 'Union')
+      for (const member of t.types) {
+        if (member.kind === 'Any') return AnyType;
+        flattened.push(member);
+      }
+    else {
+      if (t.kind === 'Any') return AnyType;
+      flattened.push(t);
+    }
 
   const unique = dedupeTypes(flattened, 'Never');
 
   const [only] = unique;
   if (only === undefined) return NeverType;
   if (unique.length === 1) return only;
-
-  if (unique.some(t => t.kind === 'Any')) return AnyType;
 
   return { 'kind': 'Union', 'types': unique };
 };
@@ -295,8 +388,9 @@ export const resolveLazyType = (type: LazyType): LuauType => {
 
 /** Resolves type references and lazy types. */
 export const resolveType = (type: LuauType, classes?: Map<string, ClassType>): LuauType => {
+  if (type.kind !== 'Lazy' && type.kind !== 'TypeReference') return type;
   if (type.kind === 'Lazy') return resolveLazyType(type);
-  if (type.kind === 'TypeReference' && classes !== undefined) {
+  if (classes !== undefined) {
     const resolved = classes.get(type.name);
     if (resolved !== undefined) return resolved;
   }
@@ -328,18 +422,22 @@ export const isTruthy = (type: LuauType): boolean => isFalsy(type) === false;
 export const isCallable = (type: LuauType): boolean => type.kind === 'Function' || type.kind === 'Any';
 
 /** Checks pairwise structural equality of two type lists, requiring equal length. */
-export const typeListsEqual = (a: ReadonlyArray<LuauType>, b: ReadonlyArray<LuauType>): boolean =>
-  a.length === b.length &&
-  a.every((t, i) => {
-    const other = b[i];
-    return other !== undefined && typesEqual(t, other);
-  });
+export const typeListsEqual = (a: ReadonlyArray<LuauType>, b: ReadonlyArray<LuauType>): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const itemA = a[i];
+    const itemB = b[i];
+    if (itemA === undefined || itemB === undefined || typesEqual(itemA, itemB) === false) return false;
+  }
+  return true;
+};
 
 /** Checks structural equality between two types. */
 export const typesEqual = (a: LuauType, b: LuauType): boolean => {
+  if (a === b) return true;
   const resolvedA = resolveType(a);
   const resolvedB = resolveType(b);
-
+  if (resolvedA === resolvedB) return true;
   switch (resolvedA.kind) {
     case 'Primitive':
       return resolvedB.kind === 'Primitive' && resolvedA.name === resolvedB.name;
@@ -380,10 +478,13 @@ export const typesEqual = (a: LuauType, b: LuauType): boolean => {
       if (resolvedB.kind !== 'Function') return false;
       if (resolvedA.params.length !== resolvedB.params.length) return false;
       if (typesEqual(resolvedA.returnType, resolvedB.returnType) === false) return false;
-      return resolvedA.params.every((p, i) => {
-        const other = resolvedB.params[i];
-        return other !== undefined && typesEqual(p.type, other.type);
-      });
+      for (let i = 0; i < resolvedA.params.length; i++) {
+        const paramA = resolvedA.params[i];
+        const paramB = resolvedB.params[i];
+        if (paramA === undefined || paramB === undefined || typesEqual(paramA.type, paramB.type) === false)
+          return false;
+      }
+      return true;
     }
 
     case 'Table': {
@@ -407,27 +508,46 @@ const typeToStringCache = new WeakMap<LuauType, string>();
 
 /** Converts a type to its string representation. */
 export const typeToString = (type: LuauType): string => {
+  switch (type.kind) {
+    case 'Primitive':
+      return type.name;
+    case 'Literal':
+      return type.baseType === 'string' ? `"${type.value}"` : String(type.value);
+    case 'Class':
+    case 'TypeReference':
+    case 'TypeVariable':
+      return type.name;
+    case 'Enum':
+      return `Enum.${type.name}`;
+    case 'Any':
+      return 'any';
+    case 'Unknown':
+      return 'unknown';
+    case 'Never':
+      return 'never';
+    case 'Error':
+      return `<error: ${type.message}>`;
+  }
+
   const cached = typeToStringCache.get(type);
   if (cached !== undefined) return cached;
 
   const resolved = resolveType(type);
+  if (resolved !== type) {
+    const resolvedStr = typeToString(resolved);
+    typeToStringCache.set(type, resolvedStr);
+    return resolvedStr;
+  }
 
   let result: string;
 
   switch (resolved.kind) {
-    case 'Primitive':
-      result = resolved.name;
-      break;
-
-    case 'Literal':
-      result = resolved.baseType === 'string' ? `"${resolved.value}"` : String(resolved.value);
-      break;
-
     case 'Function': {
-      const params = resolved.params.map(p => {
+      const params: string[] = [];
+      for (const p of resolved.params) {
         const name = p.name !== undefined ? `${p.name}: ` : '';
-        return `${name}${typeToString(p.type)}`;
-      });
+        params.push(`${name}${typeToString(p.type)}`);
+      }
       result = `(${params.join(', ')}) -> ${typeToString(resolved.returnType)}`;
       break;
     }
@@ -437,32 +557,28 @@ export const typeToString = (type: LuauType): string => {
       else if (resolved.properties.size === 0 && resolved.indexer !== undefined)
         result = `{[${typeToString(resolved.indexer.keyType)}]: ${typeToString(resolved.indexer.valueType)}}`;
       else {
-        const props = Array.from(resolved.properties.entries())
-          .map(([k, v]) => `${k}: ${typeToString(v.type)}`)
-          .join(', ');
-        if (resolved.indexer !== undefined) {
-          const indexerStr = `[${typeToString(resolved.indexer.keyType)}]: ${typeToString(resolved.indexer.valueType)}`;
-          result = `{${props}, ${indexerStr}}`;
-        } else result = `{${props}}`;
+        const props: string[] = [];
+        for (const [k, v] of resolved.properties) props.push(`${k}: ${typeToString(v.type)}`);
+        if (resolved.indexer !== undefined)
+          props.push(`[${typeToString(resolved.indexer.keyType)}]: ${typeToString(resolved.indexer.valueType)}`);
+        result = `{${props.join(', ')}}`;
       }
       break;
     }
 
-    case 'Class':
-      result = resolved.name;
+    case 'Union': {
+      const parts: string[] = [];
+      for (const member of resolved.types) parts.push(typeToString(member));
+      result = parts.join(' | ');
       break;
+    }
 
-    case 'Enum':
-      result = `Enum.${resolved.name}`;
+    case 'Intersection': {
+      const parts: string[] = [];
+      for (const member of resolved.types) parts.push(typeToString(member));
+      result = parts.join(' & ');
       break;
-
-    case 'Union':
-      result = resolved.types.map(typeToString).join(' | ');
-      break;
-
-    case 'Intersection':
-      result = resolved.types.map(typeToString).join(' & ');
-      break;
+    }
 
     case 'Optional':
       result = `${typeToString(resolved.type)}?`;
@@ -472,33 +588,12 @@ export const typeToString = (type: LuauType): string => {
       result = `...${typeToString(resolved.type)}`;
       break;
 
-    case 'Generic':
-      result = `${typeToString(resolved.base)}<${resolved.typeArgs.map(typeToString).join(', ')}>`;
+    case 'Generic': {
+      const args: string[] = [];
+      for (const arg of resolved.typeArgs) args.push(typeToString(arg));
+      result = `${typeToString(resolved.base)}<${args.join(', ')}>`;
       break;
-
-    case 'TypeVariable':
-      result = resolved.name;
-      break;
-
-    case 'TypeReference':
-      result = resolved.name;
-      break;
-
-    case 'Any':
-      result = 'any';
-      break;
-
-    case 'Unknown':
-      result = 'unknown';
-      break;
-
-    case 'Never':
-      result = 'never';
-      break;
-
-    case 'Error':
-      result = `<error: ${resolved.message}>`;
-      break;
+    }
 
     case 'Lazy':
       result = typeToString(resolveLazyType(resolved));
@@ -508,7 +603,7 @@ export const typeToString = (type: LuauType): string => {
       result = '<unknown>';
   }
 
-  typeToStringCache.set(resolved, result);
+  typeToStringCache.set(type, result);
 
   return result;
 };

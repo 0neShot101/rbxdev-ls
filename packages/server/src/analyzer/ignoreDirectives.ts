@@ -1,3 +1,5 @@
+import { rangeStartLine } from '@parser/range';
+
 import type { Comment } from '@typings/ast';
 import type { IgnoreState } from '@typings/ignoreDirectives';
 
@@ -23,20 +25,36 @@ const extractDirective = (comment: Comment): string | undefined => {
   return undefined;
 };
 
+/** Empty ignore state shared by programs with no ignore directives. */
+export const EMPTY_IGNORE_STATE: IgnoreState = { 'ignoredLines': new Set<number>() };
+
 /** Parses an array of comments to build a set of line numbers that should be ignored for diagnostics. */
 export const parseIgnoreDirectives = (comments: ReadonlyArray<Comment>, totalLines: number): IgnoreState => {
+  let directives: Array<{ line: number; directive: string }> | undefined;
+  let prevLine = -1;
+  let outOfOrder = false;
+
+  for (const comment of comments) {
+    if (comment.value.includes('@rbxls-') === false) continue;
+    const directive = extractDirective(comment);
+    if (directive === undefined) continue;
+    const line = rangeStartLine(comment.range);
+    if (line < prevLine) outOfOrder = true;
+    prevLine = line;
+    (directives ??= []).push({ line, directive });
+  }
+
+  if (directives === undefined) return EMPTY_IGNORE_STATE;
+
+  if (outOfOrder) directives.sort((a, b) => a.line - b.line);
+
   const ignoredLines = new Set<number>();
   let disableStartLine: number | undefined;
 
-  const sortedComments = [...comments].sort((a, b) => a.range.start.line - b.range.start.line);
+  for (const entry of directives) {
+    const commentLine = entry.line;
 
-  for (const comment of sortedComments) {
-    const directive = extractDirective(comment);
-    if (directive === undefined) continue;
-
-    const commentLine = comment.range.start.line;
-
-    switch (directive) {
+    switch (entry.directive) {
       case DIRECTIVE_IGNORE:
       case DIRECTIVE_DISABLE_NEXT_LINE:
         ignoredLines.add(commentLine + 1);

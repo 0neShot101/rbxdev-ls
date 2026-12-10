@@ -28,13 +28,16 @@ export const createScope = (parent: Scope | undefined, kind: ScopeKind = 'Block'
 export const resetScopeCounter = (): void => void (scopeIdCounter = 0);
 
 /** Creates a new type environment for type checking. */
-export const createTypeEnvironment = (mode: TypeCheckMode = 'strict'): TypeEnvironment => {
+export const createTypeEnvironment = (
+  mode: TypeCheckMode = 'strict',
+  classes?: Map<string, ClassType>,
+): TypeEnvironment => {
   const globalScope = createScope(undefined, 'Global');
   return {
     mode,
     globalScope,
     'currentScope': globalScope,
-    'classes': new Map(),
+    'classes': classes ?? new Map(),
     'enums': new Map(),
     'localBindings': [],
   };
@@ -61,7 +64,13 @@ export const defineSymbol = (
 
   env.currentScope.symbols.set(name, symbol);
 
-  if (site !== undefined) env.localBindings?.push({ ...site, symbol, 'scope': site.scope ?? env.currentScope });
+  if (site !== undefined && env.localBindings !== undefined)
+    env.localBindings.push({
+      'declaration': site.declaration,
+      'visibleFrom': site.visibleFrom,
+      symbol,
+      'scope': site.scope ?? env.currentScope,
+    });
 };
 
 /** Defines a symbol in the current scope with a source location. */
@@ -88,8 +97,10 @@ export const lookupSymbol = (env: TypeEnvironment, name: string): Symbol | undef
   let scope: Scope | undefined = env.currentScope;
 
   while (scope !== undefined) {
-    const symbol = scope.symbols.get(name);
-    if (symbol !== undefined) return symbol;
+    if (scope.symbols.size > 0) {
+      const symbol = scope.symbols.get(name);
+      if (symbol !== undefined) return symbol;
+    }
     scope = scope.parent;
   }
 
@@ -108,8 +119,10 @@ export const lookupTypeAlias = (env: TypeEnvironment, name: string): LuauType | 
   let scope: Scope | undefined = env.currentScope;
 
   while (scope !== undefined) {
-    const type = scope.types.get(name);
-    if (type !== undefined) return type;
+    if (scope.types.size > 0) {
+      const type = scope.types.get(name);
+      if (type !== undefined) return type;
+    }
     scope = scope.parent;
   }
 

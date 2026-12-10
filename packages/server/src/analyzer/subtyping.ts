@@ -1,4 +1,4 @@
-import { resolveType, typeListsEqual, typesEqual } from '@analyzer/values';
+import { resolveType, typeListsEqual } from '@analyzer/values';
 import type { ClassType, FunctionType, LuauType, TableType } from '@typings/types';
 import type { SubtypeContext } from '@typings/subtyping';
 
@@ -7,37 +7,60 @@ const defaultContext: SubtypeContext = {
   'variance': 'covariant',
 };
 
+const contravariantStrict: SubtypeContext = { 'mode': 'strict', 'variance': 'contravariant' };
+const contravariantNonstrict: SubtypeContext = { 'mode': 'nonstrict', 'variance': 'contravariant' };
+const contravariantNocheck: SubtypeContext = { 'mode': 'nocheck', 'variance': 'contravariant' };
+
+const getContravariantContext = (ctx: SubtypeContext): SubtypeContext => {
+  if (ctx.variance === 'contravariant') return ctx;
+  if (ctx.mode === 'strict') return contravariantStrict;
+  return ctx.mode === 'nonstrict' ? contravariantNonstrict : contravariantNocheck;
+};
+
 /** Determines whether a type is a subtype of another type according to Luau's type system rules. */
 export const isSubtype = (sub: LuauType, sup: LuauType, ctx: SubtypeContext = defaultContext): boolean => {
+  if (sub === sup) return true;
   const subResolved = resolveType(sub);
   const supResolved = resolveType(sup);
 
-  if (typesEqual(subResolved, supResolved)) return true;
+  if (subResolved === supResolved) return true;
+  if (supResolved.kind === 'Any' || supResolved.kind === 'Unknown') return true;
+  if (subResolved.kind === 'Never' || subResolved.kind === 'Any' || subResolved.kind === 'Error') return true;
+
+  if (subResolved.kind === 'Primitive' && supResolved.kind === 'Primitive')
+    return subResolved.name === supResolved.name;
+  if (subResolved.kind === 'Literal') {
+    if (supResolved.kind === 'Primitive') return subResolved.baseType === supResolved.name;
+    if (supResolved.kind === 'Literal')
+      return subResolved.baseType === supResolved.baseType && subResolved.value === supResolved.value;
+  }
+  if (subResolved.kind === 'Enum' && supResolved.kind === 'Enum') return subResolved.name === supResolved.name;
+  if (subResolved.kind === 'TypeVariable' && supResolved.kind === 'TypeVariable')
+    return subResolved.id === supResolved.id;
 
   if (subResolved.kind === 'TypeReference' && supResolved.kind === 'Table') return true;
   if (subResolved.kind === 'Table' && supResolved.kind === 'TypeReference') return true;
   if (subResolved.kind === 'TypeReference' && supResolved.kind === 'TypeReference')
     if (subResolved.name === supResolved.name) return true;
 
-  if (ctx.mode !== 'strict') if (subResolved.kind === 'Any' || supResolved.kind === 'Any') return true;
-
-  if (supResolved.kind === 'Any') return true;
-  if (supResolved.kind === 'Unknown') return true;
-  if (subResolved.kind === 'Never') return true;
-  if (subResolved.kind === 'Any') return true;
-  if (subResolved.kind === 'Error') return true;
-
   if (subResolved.kind === 'Primitive' && subResolved.name === 'nil') {
     if (supResolved.kind === 'Optional') return true;
-    if (supResolved.kind === 'Union') return supResolved.types.some(t => t.kind === 'Primitive' && t.name === 'nil');
+    if (supResolved.kind === 'Union')
+      for (const t of supResolved.types) if (t.kind === 'Primitive' && t.name === 'nil') return true;
   }
 
   if (subResolved.kind === 'Optional') {
     if (supResolved.kind === 'Optional') return isSubtype(subResolved.type, supResolved.type, ctx);
     if (supResolved.kind === 'Union') {
-      const hasNil = supResolved.types.some(t => t.kind === 'Primitive' && t.name === 'nil');
+      let hasNil = false;
+      for (const t of supResolved.types)
+        if (t.kind === 'Primitive' && t.name === 'nil') {
+          hasNil = true;
+          break;
+        }
       if (hasNil) {
-        const nonNilTypes = supResolved.types.filter(t => t.kind !== 'Primitive' || t.name !== 'nil');
+        const nonNilTypes: LuauType[] = [];
+        for (const t of supResolved.types) if (t.kind !== 'Primitive' || t.name !== 'nil') nonNilTypes.push(t);
         const [onlyType] = nonNilTypes;
         if (nonNilTypes.length === 1 && onlyType !== undefined) return isSubtype(subResolved.type, onlyType, ctx);
         return isSubtype(subResolved.type, { 'kind': 'Union', 'types': nonNilTypes }, ctx);
@@ -45,14 +68,25 @@ export const isSubtype = (sub: LuauType, sup: LuauType, ctx: SubtypeContext = de
     }
   }
 
-  if (subResolved.kind === 'Union') return subResolved.types.every(t => isSubtype(t, supResolved, ctx));
+  if (subResolved.kind === 'Union') {
+    for (const t of subResolved.types) if (isSubtype(t, supResolved, ctx) === false) return false;
+    return true;
+  }
 
-  if (supResolved.kind === 'Union') return supResolved.types.some(t => isSubtype(subResolved, t, ctx));
+  if (supResolved.kind === 'Union') {
+    for (const t of supResolved.types) if (isSubtype(subResolved, t, ctx)) return true;
+    return false;
+  }
 
-  if (supResolved.kind === 'Intersection') return supResolved.types.every(t => isSubtype(subResolved, t, ctx));
+  if (supResolved.kind === 'Intersection') {
+    for (const t of supResolved.types) if (isSubtype(subResolved, t, ctx) === false) return false;
+    return true;
+  }
 
-  if (subResolved.kind === 'Intersection') return subResolved.types.some(t => isSubtype(t, supResolved, ctx));
-
+  if (subResolved.kind === 'Intersection') {
+    for (const t of subResolved.types) if (isSubtype(t, supResolved, ctx)) return true;
+    return false;
+  }
   if (subResolved.kind === 'Literal') {
     if (supResolved.kind === 'Primitive') return subResolved.baseType === supResolved.name;
     if (supResolved.kind === 'Literal') return subResolved.value === supResolved.value;
@@ -85,9 +119,11 @@ const isFunctionSubtype = (sub: FunctionType, sup: FunctionType, ctx: SubtypeCon
 
   if (sup.isVariadic === false && sub.params.length > sup.params.length) return false;
 
-  const contravariantCtx: SubtypeContext = { ...ctx, 'variance': 'contravariant' };
+  const contravariantCtx = getContravariantContext(ctx);
 
-  for (const [i, supParam] of sup.params.entries()) {
+  for (let i = 0; i < sup.params.length; i++) {
+    const supParam = sup.params[i];
+    if (supParam === undefined) continue;
     const subParam = sub.params[i];
 
     if (subParam === undefined) {
@@ -187,6 +223,7 @@ export const isAssignable = (source: LuauType, target: LuauType, ctx: SubtypeCon
 
 /** Finds the common supertype of two types, used for type inference in conditional expressions. */
 export const commonType = (a: LuauType, b: LuauType, ctx: SubtypeContext = defaultContext): LuauType => {
+  if (a === b) return a;
   if (isSubtype(a, b, ctx)) return b;
   if (isSubtype(b, a, ctx)) return a;
 
