@@ -20,6 +20,8 @@ export const createBridge = (
   let lastConnected: boolean = false;
   let lastExecutorName: string | undefined;
   let lastClientType: string | undefined;
+  let lastBarText: string | undefined;
+  let lastBarTooltip: string | undefined;
   let isPollingExecutorStatus = false;
   const listeners = new Set<BridgeChangeListener>();
 
@@ -36,29 +38,36 @@ export const createBridge = (
     emit(false);
   };
 
+  const setStatusBar = (text: string, tooltip: string): void => {
+    if (lastBarText !== text) {
+      statusBarItem.text = text;
+      lastBarText = text;
+    }
+    if (lastBarTooltip !== tooltip) {
+      statusBarItem.tooltip = tooltip;
+      lastBarTooltip = tooltip;
+    }
+    statusBarItem.backgroundColor = undefined;
+  };
+
   const updateStatusBar = (status: BridgeStatus, executorName?: string, clientType?: string): void => {
     switch (status) {
       case 'stopped':
-        statusBarItem.text = '$(circle-outline) Roblox';
-        statusBarItem.tooltip = 'Bridge stopped - Click to start';
-        statusBarItem.backgroundColor = undefined;
+        setStatusBar('$(circle-outline) Roblox', 'Bridge stopped - Click to start');
         break;
       case 'waiting':
-        statusBarItem.text = '$(sync~spin) Roblox';
-        statusBarItem.tooltip = 'Waiting for connection...';
-        statusBarItem.backgroundColor = undefined;
+        setStatusBar('$(sync~spin) Roblox', 'Waiting for connection...');
         break;
       case 'connected': {
         const label = clientType === 'studio' ? 'Studio' : (executorName ?? 'Connected');
-        statusBarItem.text = `$(circle-filled) Roblox: ${label}`;
-        statusBarItem.tooltip = `Connected to ${clientType === 'studio' ? 'Roblox Studio' : (executorName ?? 'client')} - Click to disconnect`;
-        statusBarItem.backgroundColor = undefined;
+        setStatusBar(
+          `$(circle-filled) Roblox: ${label}`,
+          `Connected to ${clientType === 'studio' ? 'Roblox Studio' : (executorName ?? 'client')} - Click to disconnect`,
+        );
         break;
       }
       case 'error':
-        statusBarItem.text = '$(error) Roblox';
-        statusBarItem.tooltip = 'Bridge error - Click to retry';
-        statusBarItem.backgroundColor = undefined;
+        setStatusBar('$(error) Roblox', 'Bridge error - Click to retry');
         break;
     }
   };
@@ -75,6 +84,33 @@ export const createBridge = (
     }
   };
 
+  const applyStatus = (response: ExecutorStatusResponse): void => {
+    const currentClientType = response.clientType ?? undefined;
+
+    if (response.isConnected && lastConnected === false) {
+      const label = currentClientType === 'studio' ? 'Roblox Studio' : (response.executorName ?? 'client');
+      window.showInformationMessage(`Roblox: Connected to ${label}`);
+      lastExecutorName = response.executorName;
+      lastClientType = currentClientType;
+      commands.executeCommand('setContext', 'rbxdev-ls:bridgeConnected', true);
+      commands.executeCommand('setContext', 'rbxdev-ls:clientType', currentClientType ?? 'executor');
+      emit(true);
+      void applyAutoRefreshSetting();
+    } else if (response.isConnected === false && lastConnected) {
+      const label = lastClientType === 'studio' ? 'Roblox Studio' : (lastExecutorName ?? 'Client');
+      window.showWarningMessage(`Roblox: ${label} disconnected`);
+      resetBridgeUiState();
+    }
+    lastConnected = response.isConnected;
+
+    if (response.isConnected) {
+      updateStatusBar('connected', response.executorName, currentClientType);
+      lastExecutorName = response.executorName;
+      lastClientType = currentClientType;
+    } else if (response.isRunning) updateStatusBar('waiting');
+    else updateStatusBar('stopped');
+  };
+
   const pollExecutorStatus = async (): Promise<void> => {
     if (isPollingExecutorStatus === true) return;
 
@@ -82,42 +118,20 @@ export const createBridge = (
 
     try {
       const response = await client.sendRequest<ExecutorStatusResponse>('custom/executorStatus');
-
-      const currentClientType = response.clientType ?? undefined;
-
-      if (response.isConnected && lastConnected === false) {
-        const label = currentClientType === 'studio' ? 'Roblox Studio' : (response.executorName ?? 'client');
-        window.showInformationMessage(`Roblox: Connected to ${label}`);
-        lastExecutorName = response.executorName;
-        lastClientType = currentClientType;
-        commands.executeCommand('setContext', 'rbxdev-ls:bridgeConnected', true);
-        commands.executeCommand('setContext', 'rbxdev-ls:clientType', currentClientType ?? 'executor');
-        emit(true);
-        void applyAutoRefreshSetting();
-      } else if (response.isConnected === false && lastConnected) {
-        const label = lastClientType === 'studio' ? 'Roblox Studio' : (lastExecutorName ?? 'Client');
-        window.showWarningMessage(`Roblox: ${label} disconnected`);
-        resetBridgeUiState();
-      }
-      lastConnected = response.isConnected;
-
-      if (response.isConnected) {
-        updateStatusBar('connected', response.executorName, currentClientType);
-        lastExecutorName = response.executorName;
-        lastClientType = currentClientType;
-      } else if (response.isRunning) updateStatusBar('waiting');
-      else updateStatusBar('stopped');
+      applyStatus(response);
     } catch {
       if (lastConnected === true) {
         window.showWarningMessage(`Roblox: ${lastExecutorName ?? 'Executor'} disconnected`);
         lastConnected = false;
+        resetBridgeUiState();
       }
       updateStatusBar('stopped');
-      resetBridgeUiState();
     } finally {
       isPollingExecutorStatus = false;
     }
   };
+
+  context.subscriptions.push(client.onNotification('custom/executorStatusChanged', applyStatus));
 
   context.subscriptions.push(
     workspace.onDidChangeConfiguration(e => {

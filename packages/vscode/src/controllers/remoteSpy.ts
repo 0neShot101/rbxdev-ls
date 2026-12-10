@@ -279,27 +279,37 @@ export const createRemoteSpy = (
     }
   });
 
+  const logSeparator = '─'.repeat(60);
+
   client.onNotification('custom/remoteSpy', call => {
-    const updating = call.id !== undefined && remoteSpyState.calls.some(entry => entry.id === call.id);
+    let existingIndex = -1;
+    if (call.id !== undefined)
+      for (let i = remoteSpyState.calls.length - 1; i >= 0; i--)
+        if (remoteSpyState.calls[i]?.id === call.id) {
+          existingIndex = i;
+          break;
+        }
+    const updating = existingIndex >= 0;
 
     if (updating === false && (call.returnStatus === 'returned' || call.returnStatus === 'unavailable')) return;
     if (updating === false && remoteSpyState.paused === true) return;
     if (updating === false && isCallIgnored(call, remoteSpyState.ignoreList)) return;
 
     addCall(remoteSpyState, call);
-    const callIndex = remoteSpyState.calls.length - 1;
 
-    if (updating) pushSpyState();
-    else remoteSpyPanel.addCall(call, callIndex);
+    if (updating) remoteSpyPanel.updateCall(call, existingIndex);
+    else remoteSpyPanel.addCall(call, remoteSpyState.calls.length - 1);
 
     const timestamp = new Date(call.timestamp * 1000).toLocaleTimeString();
-    remoteSpyChannel.appendLine('─'.repeat(60));
-    remoteSpyChannel.appendLine(`[${timestamp}] ${call.method} → ${call.remoteName} (${call.remoteType})`);
-    remoteSpyChannel.appendLine('');
-    remoteSpyChannel.appendLine(call.code);
-    if (call.returnStatus === 'returned')
-      remoteSpyChannel.appendLine(`Returned (${call.returnCount ?? 0}): ${call.returns ?? ''}`);
-    remoteSpyChannel.appendLine('');
+    const lines = [
+      logSeparator,
+      `[${timestamp}] ${call.method} → ${call.remoteName} (${call.remoteType})`,
+      '',
+      call.code,
+    ];
+    if (call.returnStatus === 'returned') lines.push(`Returned (${call.returnCount ?? 0}): ${call.returns ?? ''}`);
+    lines.push('');
+    remoteSpyChannel.appendLine(lines.join('\n'));
   });
 
   context.subscriptions.push(

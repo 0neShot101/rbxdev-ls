@@ -7,6 +7,25 @@ import type { ExtensionContext } from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
 import type { ConsoleController } from '@typings/controllers';
 
+const SERVICE_DIRS = {
+  'ServerScriptService': 'src/server',
+  'ServerStorage': 'src/server/storage',
+  'ReplicatedStorage': 'src/shared',
+  'ReplicatedFirst': 'src/client/first',
+  'StarterPlayer': 'src/client',
+  'StarterPlayerScripts': 'src/client',
+  'StarterCharacterScripts': 'src/client/character',
+  'StarterGui': 'src/client/gui',
+  'StarterPack': 'src/client/starterpack',
+} satisfies Record<string, string>;
+
+const isServiceWithDir = (name: string): name is keyof typeof SERVICE_DIRS =>
+  Object.prototype.hasOwnProperty.call(SERVICE_DIRS, name);
+
+const STACK_PATTERNS: ReadonlyArray<RegExp> = [/Script '([^']+)',?\s*Line (\d+)/i, /((?:game\.)?[\w.]+):(\d+)/];
+
+const MAX_PATH_CACHE_ENTRIES = 500;
+
 /**
  * Creates the Roblox console: its output channel, log formatting and source-stack mapping.
  * @param context - Extension context that owns the channel.
@@ -24,38 +43,39 @@ export const createConsole = (context: ExtensionContext, client: LanguageClient)
   const outputChannel = window.createOutputChannel('Roblox Console');
   context.subscriptions.push(outputChannel);
 
+  const resolvedPathCache = new Map<string, string | null>();
+  context.subscriptions.push(workspace.onDidChangeWorkspaceFolders(() => resolvedPathCache.clear()));
+
+  const cacheResolvedPath = (key: string, value: string | null): void => {
+    if (resolvedPathCache.size >= MAX_PATH_CACHE_ENTRIES) {
+      const oldest = resolvedPathCache.keys().next();
+      if (oldest.done === false) resolvedPathCache.delete(oldest.value);
+    }
+    resolvedPathCache.set(key, value);
+  };
+
   const toFilePath = (robloxPath: string, line?: number): string => {
     const withLine = (value: string): string => (line !== undefined ? `${value}:${line}` : value);
+
+    const cached = resolvedPathCache.get(robloxPath);
+    if (cached !== undefined) return withLine(cached ?? robloxPath);
 
     const workspaceFolders = workspace.workspaceFolders;
     if (workspaceFolders === undefined || workspaceFolders.length === 0) return withLine(robloxPath);
 
-    const workspaceRoots = workspaceFolders.map(folder => folder.uri.fsPath);
-
     const pathParts = robloxPath.replace(/^game\./, '').split('.');
-
-    const serviceDirs = new Map(
-      Object.entries({
-        'ServerScriptService': 'src/server',
-        'ServerStorage': 'src/server/storage',
-        'ReplicatedStorage': 'src/shared',
-        'ReplicatedFirst': 'src/client/first',
-        'StarterPlayer': 'src/client',
-        'StarterPlayerScripts': 'src/client',
-        'StarterCharacterScripts': 'src/client/character',
-        'StarterGui': 'src/client/gui',
-        'StarterPack': 'src/client/starterpack',
-      }),
-    );
-
     const service = pathParts[0];
     if (service === undefined) return withLine(robloxPath);
 
-    const basePath = serviceDirs.get(service);
-    if (basePath === undefined) return withLine(robloxPath);
+    const basePath = isServiceWithDir(service) ? SERVICE_DIRS[service] : undefined;
+    if (basePath === undefined) {
+      cacheResolvedPath(robloxPath, null);
+      return withLine(robloxPath);
+    }
 
     const scriptPath = pathParts.slice(1).join('/');
-    for (const workspaceRoot of workspaceRoots) {
+    for (const folder of workspaceFolders) {
+      const workspaceRoot = folder.uri.fsPath;
       const candidates = [
         path.join(workspaceRoot, basePath, `${scriptPath}.server.luau`),
         path.join(workspaceRoot, basePath, `${scriptPath}.client.luau`),
@@ -67,16 +87,19 @@ export const createConsole = (context: ExtensionContext, client: LanguageClient)
         path.join(workspaceRoot, basePath, scriptPath, 'init.lua'),
       ];
 
-      for (const filePath of candidates) if (fs.existsSync(filePath)) return withLine(filePath);
+      for (const filePath of candidates)
+        if (fs.existsSync(filePath)) {
+          cacheResolvedPath(robloxPath, filePath);
+          return withLine(filePath);
+        }
     }
 
+    cacheResolvedPath(robloxPath, null);
     return withLine(robloxPath);
   };
 
   const formatStackLine = (stackLine: string): string => {
-    const patterns = [/Script '([^']+)',?\s*Line (\d+)/i, /((?:game\.)?[\w.]+):(\d+)/];
-
-    for (const pattern of patterns) {
+    for (const pattern of STACK_PATTERNS) {
       const match = stackLine.match(pattern);
       if (match !== null && match[1] !== undefined && match[2] !== undefined) {
         const robloxPath = match[1];
@@ -94,16 +117,16 @@ export const createConsole = (context: ExtensionContext, client: LanguageClient)
     const prefix = log.level === 'error' ? '[ERROR]' : log.level === 'warn' ? '[WARN]' : '[INFO]';
     const timestamp = new Date(log.timestamp * 1000).toLocaleTimeString();
 
-    const formattedMessage = formatStackLine(log.message);
-    outputChannel.appendLine(`${timestamp} ${prefix} ${formattedMessage}`);
+    const lines = [`${timestamp} ${prefix} ${formatStackLine(log.message)}`];
 
     if (log.stack !== undefined) {
       const stackLines = log.stack.split('\n');
-      for (const line of stackLines) outputChannel.appendLine(formatStackLine(line));
+      for (const line of stackLines) lines.push(formatStackLine(line));
     }
+
+    outputChannel.appendLine(lines.join('\n'));
 
     if (log.level === 'error') outputChannel.show(true);
   });
-
   return { log };
 };

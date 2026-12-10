@@ -41,15 +41,18 @@ const isPath = (path: ReadonlyArray<string> | undefined): path is ReadonlyArray<
 /**
  * Renders a game tree node and its children as an indented text tree.
  */
-const formatNode = (node: GameTreeNode, indent: number = 0): string => {
-  let result = `${'  '.repeat(indent)}${node.name} (${node.className})`;
-
-  if (node.hasChildren === true && (node.children === undefined || node.children.length === 0)) result += ' [+]';
+const appendFormattedNode = (node: GameTreeNode, indent: number, lines: string[]): void => {
+  const suffix = node.hasChildren === true && (node.children === undefined || node.children.length === 0) ? ' [+]' : '';
+  lines.push(`${'  '.repeat(indent)}${node.name} (${node.className})${suffix}`);
 
   if (node.children !== undefined && node.children.length > 0)
-    result += '\n' + node.children.map(child => formatNode(child, indent + 1)).join('\n');
+    for (const child of node.children) appendFormattedNode(child, indent + 1, lines);
+};
 
-  return result;
+const formatNode = (node: GameTreeNode, indent: number = 0): string => {
+  const lines: string[] = [];
+  appendFormattedNode(node, indent, lines);
+  return lines.join('\n');
 };
 
 /**

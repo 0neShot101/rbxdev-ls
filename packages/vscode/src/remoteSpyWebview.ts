@@ -139,10 +139,24 @@ export class RemoteSpyPanel {
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
       const batch = this.pendingCalls.splice(0);
-      for (const entry of batch) this.panel?.webview.postMessage({ 'type': 'addCall', 'call': entry });
+      if (batch.length === 1) {
+        const first = batch[0];
+        if (first !== undefined) this.panel?.webview.postMessage({ 'type': 'addCall', 'call': first });
+      } else if (batch.length > 1) this.panel?.webview.postMessage({ 'type': 'addCalls', 'calls': batch });
     }, 50);
   };
 
+  /** Sends an updated call snapshot (such as return values) without resending all calls. */
+  updateCall = (call: RemoteSpyCallEntry, index: number): void => {
+    if (this.panel === undefined) return;
+    if (call.id !== undefined)
+      for (let i = this.pendingCalls.length - 1; i >= 0; i--)
+        if (this.pendingCalls[i]?.id === call.id) {
+          this.pendingCalls[i] = { ...call, index };
+          return;
+        }
+    this.panel.webview.postMessage({ 'type': 'updateCall', 'call': { ...call, index } });
+  };
   /**
    * Sends the full state snapshot to the WebView
    */
@@ -457,6 +471,39 @@ export class RemoteSpyPanel {
       sourcePending: false,
     };
 
+    const callListEl = document.getElementById('call-list');
+    const emptyStateEl = document.getElementById('empty-state');
+    const emptyTitleEl = document.getElementById('empty-title');
+    const emptyTextEl = document.getElementById('empty-text');
+    const shownCountEl = document.getElementById('shown-count');
+    const codeViewEl = document.getElementById('code-view');
+    const codeEmptyEl = document.getElementById('code-empty');
+    const codeActionsEl = document.getElementById('code-actions');
+    const codeHeaderEl = document.getElementById('code-header');
+    const codeHeaderTextEl = document.getElementById('code-header-text');
+    const detailTypeEl = document.getElementById('detail-type');
+    const detailPathEl = document.getElementById('detail-path');
+    const detailMethodEl = document.getElementById('detail-method');
+    const detailSourceEl = document.getElementById('detail-source');
+    const detailTimeEl = document.getElementById('detail-time');
+    const detailBlockedEl = document.getElementById('detail-blocked');
+    const tabEls = [document.getElementById('tab-code'), document.getElementById('tab-args'), document.getElementById('tab-returns')];
+    const tabButtonIds = ['tab-code', 'tab-args', 'tab-returns'];
+    const copyContentEl = document.getElementById('copy-content');
+    const listsPanelEl = document.getElementById('lists-panel');
+    const btnIgnoresEl = document.getElementById('btn-ignores');
+    const btnBlocksEl = document.getElementById('btn-blocks');
+    const statusTextEl = document.getElementById('status-text');
+    const statusDotEl = document.getElementById('status-dot');
+    const callCountEl = document.getElementById('call-count');
+    const btnPauseEl = document.getElementById('btn-pause');
+    const btnToggleEl = document.getElementById('btn-toggle');
+    const captureSourceEl = document.getElementById('capture-source');
+    const btnClearEl = document.getElementById('btn-clear');
+    const ignoreCountEl = document.getElementById('ignore-count');
+    const blockCountEl = document.getElementById('block-count');
+    let shownCountValue = 0;
+
     const LUAU_KEYWORDS = new Set([
       'and', 'break', 'continue', 'do', 'else', 'elseif', 'end', 'false',
       'for', 'function', 'if', 'in', 'local', 'nil', 'not', 'or',
@@ -530,27 +577,45 @@ export class RemoteSpyPanel {
 
     const formatTime = (timestamp) => new Date(timestamp * 1000).toLocaleTimeString();
 
-    const matchesSearch = (call) => {
+    const matchesSearch = (call, lowerQuery) => {
       if (state.captureSource !== 'both' && call.source !== undefined && call.source !== state.captureSource)
         return false;
 
-      if (state.searchQuery === '') return true;
-      const q = state.searchQuery.toLowerCase();
-      return call.remoteName.toLowerCase().includes(q)
-        || call.method.toLowerCase().includes(q)
-        || call.remotePath.join('.').toLowerCase().includes(q);
+      if (lowerQuery === '') return true;
+      return call.remoteName.toLowerCase().includes(lowerQuery)
+        || call.method.toLowerCase().includes(lowerQuery)
+        || call.remotePath.join('.').toLowerCase().includes(lowerQuery);
+    };
+
+    const renderCallRowHtml = (call, index) => {
+      const selected = index === state.selectedIndex;
+      const path = call.remotePath.join('.');
+      return '<button type="button" class="call-item' + (selected ? ' selected' : '') + '" data-index="' + index + '" aria-pressed="' + selected + '" title="' + escapeAttr(path) + '">'
+        + '<span class="call-info"><span class="call-name" style="display:block;">' + escapeHtml(call.remoteName)
+        + (call._blocked === true ? '<span class="blocked-label">Blocked</span>' : '') + '</span>'
+        + '<span class="call-path" style="display:block;">' + escapeHtml(path) + '</span></span>'
+        + '<span class="call-method">' + escapeHtml(call.method) + '</span>'
+        + '<span class="call-time">' + escapeHtml(formatTime(call.timestamp)) + '</span></button>';
     };
 
     const renderCallList = () => {
-      const list = document.getElementById('call-list');
-      const empty = document.getElementById('empty-state');
-      const filtered = state.calls.map((call, index) => ({ call, index })).filter(entry => matchesSearch(entry.call));
       const focused = document.activeElement?.closest('.call-item')?.getAttribute('data-index');
-      document.getElementById('shown-count').textContent = filtered.length + ' / ' + state.calls.length;
-      document.getElementById('empty-title').textContent = state.searchQuery !== ''
+      const lowerQuery = state.searchQuery.toLowerCase();
+      const htmlParts = [];
+      let matchedCount = 0;
+      for (let index = 0; index < state.calls.length; index++) {
+        const call = state.calls[index];
+        if (matchesSearch(call, lowerQuery)) {
+          matchedCount++;
+          htmlParts.push(renderCallRowHtml(call, index));
+        }
+      }
+      shownCountValue = matchedCount;
+      shownCountEl.textContent = matchedCount + ' / ' + state.calls.length;
+      emptyTitleEl.textContent = state.searchQuery !== ''
         ? 'No matching calls'
         : state.calls.length > 0 ? 'No calls from this source' : 'No calls captured';
-      document.getElementById('empty-text').textContent = state.searchQuery !== ''
+      emptyTextEl.textContent = state.searchQuery !== ''
         ? 'Try a different name, path, or method. Filtering does not change capture.'
         : state.paused
           ? 'The display is paused. Resume it to add new calls to this log.'
@@ -561,56 +626,41 @@ export class RemoteSpyPanel {
                 ? 'Waiting for a remote call from your executor. Game-origin calls are excluded.'
                 : 'Waiting for a remote call from the game or your executor.')
             : 'Start capture, then trigger a remote call from the selected source.';
-      empty.style.display = filtered.length === 0 ? 'block' : 'none';
-      list.querySelectorAll('.call-item').forEach(item => item.remove());
-      let html = '';
-      for (const { call, index } of filtered) {
-        const selected = index === state.selectedIndex;
-        const path = call.remotePath.join('.');
-        html += '<button type="button" class="call-item' + (selected ? ' selected' : '') + '" data-index="' + index + '" aria-pressed="' + selected + '" title="' + escapeAttr(path) + '">'
-          + '<span class="call-info"><span class="call-name" style="display:block;">' + escapeHtml(call.remoteName)
-          + (call._blocked === true ? '<span class="blocked-label">Blocked</span>' : '') + '</span>'
-          + '<span class="call-path" style="display:block;">' + escapeHtml(path) + '</span></span>'
-          + '<span class="call-method">' + escapeHtml(call.method) + '</span>'
-          + '<span class="call-time">' + escapeHtml(formatTime(call.timestamp)) + '</span></button>';
-      }
-      empty.insertAdjacentHTML('afterend', html);
+      emptyStateEl.style.display = matchedCount === 0 ? 'block' : 'none';
+      callListEl.querySelectorAll('.call-item').forEach(item => item.remove());
+      if (htmlParts.length > 0) emptyStateEl.insertAdjacentHTML('afterend', htmlParts.join(''));
       if (focused !== undefined && focused !== null)
-        list.querySelector('[data-index="' + Number(focused) + '"]')?.focus({ preventScroll: true });
+        callListEl.querySelector('[data-index="' + Number(focused) + '"]')?.focus({ preventScroll: true });
     };
 
     const renderCodeView = () => {
-      const codeView = document.getElementById('code-view');
-      const codeEmpty = document.getElementById('code-empty');
-      const codeActions = document.getElementById('code-actions');
-      const codeHeader = document.getElementById('code-header');
       const call = state.calls[state.selectedIndex];
       const hasCall = call !== undefined;
-      codeView.style.display = hasCall ? 'block' : 'none';
-      codeEmpty.style.display = hasCall ? 'none' : 'block';
-      codeActions.style.display = hasCall ? 'flex' : 'none';
-      codeHeader.style.display = hasCall ? 'block' : 'none';
+      codeViewEl.style.display = hasCall ? 'block' : 'none';
+      codeEmptyEl.style.display = hasCall ? 'none' : 'block';
+      codeActionsEl.style.display = hasCall ? 'flex' : 'none';
+      codeHeaderEl.style.display = hasCall ? 'block' : 'none';
       if (hasCall === false) return;
 
-      document.getElementById('code-header-text').textContent = call.remoteName;
-      document.getElementById('detail-type').textContent = call.remoteType;
-      document.getElementById('detail-path').textContent = call.remotePath.join('.');
-      document.getElementById('detail-method').textContent = call.method;
-      document.getElementById('detail-source').textContent = 'Caller: ' + (call.source ?? 'unknown');
-      document.getElementById('detail-time').textContent = 'Captured ' + formatTime(call.timestamp);
-      document.getElementById('detail-blocked').textContent = call._blocked === true ? 'Blocked before dispatch' : 'Not blocked by this spy';
+      codeHeaderTextEl.textContent = call.remoteName;
+      detailTypeEl.textContent = call.remoteType;
+      detailPathEl.textContent = call.remotePath.join('.');
+      detailMethodEl.textContent = call.method;
+      detailSourceEl.textContent = 'Caller: ' + (call.source ?? 'unknown');
+      detailTimeEl.textContent = 'Captured ' + formatTime(call.timestamp);
+      detailBlockedEl.textContent = call._blocked === true ? 'Blocked before dispatch' : 'Not blocked by this spy';
       const tabs = ['code', 'arguments', 'returns'];
-      const buttons = ['tab-code', 'tab-args', 'tab-returns'];
 
       for (let index = 0; index < tabs.length; index++) {
         const selected = state.viewMode === tabs[index];
-        const button = document.getElementById(buttons[index]);
+        const button = tabEls[index];
         button.setAttribute('aria-selected', String(selected));
         button.tabIndex = selected ? 0 : -1;
       }
 
-      codeView.setAttribute('aria-labelledby', buttons[tabs.indexOf(state.viewMode)]);
-      const copy = document.getElementById('copy-content');
+      codeViewEl.setAttribute('aria-labelledby', tabButtonIds[tabs.indexOf(state.viewMode)]);
+      const copy = copyContentEl;
+      const codeView = codeViewEl;
       copy.disabled = false;
 
       if (state.viewMode === 'returns') {
@@ -642,58 +692,59 @@ export class RemoteSpyPanel {
     };
 
     const renderListsPanel = () => {
-      const panel = document.getElementById('lists-panel');
-      document.getElementById('btn-ignores').setAttribute('aria-pressed', String(state.listsMode === 'ignores'));
-      document.getElementById('btn-blocks').setAttribute('aria-pressed', String(state.listsMode === 'blocks'));
-      panel.style.display = state.listsMode === null ? 'none' : 'block';
+      btnIgnoresEl.setAttribute('aria-pressed', String(state.listsMode === 'ignores'));
+      btnBlocksEl.setAttribute('aria-pressed', String(state.listsMode === 'blocks'));
+      listsPanelEl.style.display = state.listsMode === null ? 'none' : 'block';
       if (state.listsMode === null) return;
       const ignored = state.listsMode === 'ignores';
       const entries = ignored ? state.ignoreList : state.blockList;
-      let html = '<div class="list-header">' + (ignored ? 'Ignored remotes' : 'Blocked remotes')
-        + '<button class="btn" data-action="' + (ignored ? 'clearIgnores' : 'clearBlocks') + '"' + (entries.length === 0 ? ' disabled' : '') + '>Clear rules</button></div>'
-        + '<p class="list-description">' + (ignored
+      const htmlParts = [
+        '<div class="list-header">',
+        ignored ? 'Ignored remotes' : 'Blocked remotes',
+        '<button class="btn" data-action="',
+        ignored ? 'clearIgnores' : 'clearBlocks',
+        '"',
+        entries.length === 0 ? ' disabled' : '',
+        '>Clear rules</button></div><p class="list-description">',
+        ignored
           ? 'Matching future calls are omitted from this log. They still reach the game server.'
-          : 'Matching outgoing calls are stopped by the active spy hook. Stopping capture removes these hooks.')
-        + '</p>';
-      if (entries.length === 0) html += '<p class="list-description">No rules. Select a call and use Remote actions to add one.</p>';
+          : 'Matching outgoing calls are stopped by the active spy hook. Stopping capture removes these hooks.',
+        '</p>',
+      ];
+      if (entries.length === 0) htmlParts.push('<p class="list-description">No rules. Select a call and use Remote actions to add one.</p>');
       for (const entry of entries)
-        html += '<div class="list-entry"><span class="entry-type">' + escapeHtml(entry.type) + '</span>'
-          + '<span class="entry-value" title="' + escapeAttr(entry.value) + '">' + escapeHtml(entry.value) + '</span>'
-          + '<button class="btn" aria-label="Remove rule for ' + escapeAttr(entry.value) + '" data-action="'
-          + (ignored ? 'removeIgnore' : 'removeBlock') + '" data-entry-type="' + escapeAttr(entry.type) + '" data-entry-value="' + escapeAttr(entry.value) + '">Remove</button></div>';
-      panel.innerHTML = html;
+        htmlParts.push(
+          '<div class="list-entry"><span class="entry-type">', escapeHtml(entry.type), '</span>',
+          '<span class="entry-value" title="', escapeAttr(entry.value), '">', escapeHtml(entry.value), '</span>',
+          '<button class="btn" aria-label="Remove rule for ', escapeAttr(entry.value), '" data-action="',
+          ignored ? 'removeIgnore' : 'removeBlock', '" data-entry-type="', escapeAttr(entry.type), '" data-entry-value="', escapeAttr(entry.value), '">Remove</button></div>',
+        );
+      listsPanelEl.innerHTML = htmlParts.join('');
     };
 
     const updateStatusBar = () => {
-      const statusText = document.getElementById('status-text');
-      const statusDot = document.getElementById('status-dot');
-      const callCount = document.getElementById('call-count');
-      const pauseButton = document.getElementById('btn-pause');
-      const toggleButton = document.getElementById('btn-toggle');
-
-      callCount.textContent = state.calls.length + ' calls · latest 1,000 retained';
+      callCountEl.textContent = state.calls.length + ' calls · latest 1,000 retained';
       const enabled = state.spyEnabled;
       const origin = state.captureSource === 'both' ? 'game and executor' : state.captureSource;
-      statusText.textContent = enabled === false ? 'Capture stopped' : state.paused ? 'Display paused · outgoing capture remains active' : 'Capturing ' + origin + ' calls';
-      statusDot.className = 'status-dot' + (enabled ? state.paused ? ' paused' : ' active' : '');
-      toggleButton.disabled = state.capturePending || state.sourcePending;
-      toggleButton.textContent = state.sourcePending
+      statusTextEl.textContent = enabled === false ? 'Capture stopped' : state.paused ? 'Display paused · outgoing capture remains active' : 'Capturing ' + origin + ' calls';
+      statusDotEl.className = 'status-dot' + (enabled ? state.paused ? ' paused' : ' active' : '');
+      btnToggleEl.disabled = state.capturePending || state.sourcePending;
+      btnToggleEl.textContent = state.sourcePending
         ? 'Updating source…'
         : state.capturePending
           ? (enabled ? 'Stopping…' : 'Starting…')
           : (enabled ? 'Stop capture' : 'Start capture');
 
-      const source = document.getElementById('capture-source');
-      source.disabled = state.capturePending || state.sourcePending;
-      if (state.sourcePending === false) source.value = state.captureSource;
-      toggleButton.className = enabled ? 'btn secondary' : 'btn primary';
-      toggleButton.setAttribute('aria-pressed', String(enabled));
-      pauseButton.textContent = state.paused ? 'Resume display' : 'Pause display';
-      pauseButton.disabled = enabled === false;
-      document.getElementById('btn-clear').disabled = state.calls.length === 0;
+      captureSourceEl.disabled = state.capturePending || state.sourcePending;
+      if (state.sourcePending === false) captureSourceEl.value = state.captureSource;
+      btnToggleEl.className = enabled ? 'btn secondary' : 'btn primary';
+      btnToggleEl.setAttribute('aria-pressed', String(enabled));
+      btnPauseEl.textContent = state.paused ? 'Resume display' : 'Pause display';
+      btnPauseEl.disabled = enabled === false;
+      btnClearEl.disabled = state.calls.length === 0;
 
-      document.getElementById('ignore-count').textContent = state.ignoreList.length.toString();
-      document.getElementById('block-count').textContent = state.blockList.length.toString();
+      ignoreCountEl.textContent = state.ignoreList.length.toString();
+      blockCountEl.textContent = state.blockList.length.toString();
     };
 
     const escapeHtml = (s) => {
@@ -711,10 +762,22 @@ export class RemoteSpyPanel {
     };
 
     const selectCall = (index) => {
+      const prevIndex = state.selectedIndex;
       state.selectedIndex = index;
-      renderCallList();
+      if (prevIndex >= 0 && prevIndex !== index) {
+        const prevRow = callListEl.querySelector('.call-item[data-index="' + prevIndex + '"]');
+        if (prevRow !== null) {
+          prevRow.classList.remove('selected');
+          prevRow.setAttribute('aria-pressed', 'false');
+        }
+      }
+      const nextRow = callListEl.querySelector('.call-item[data-index="' + index + '"]');
+      if (nextRow !== null) {
+        nextRow.classList.add('selected');
+        nextRow.setAttribute('aria-pressed', 'true');
+        nextRow.focus({ preventScroll: true });
+      }
       renderCodeView();
-      document.querySelector('.call-item[data-index="' + index + '"]')?.focus({ preventScroll: true });
       vscode.postMessage({ type: 'selectCall', index });
     };
 
@@ -763,10 +826,9 @@ export class RemoteSpyPanel {
     };
 
     let shouldAutoScroll = true;
-    const callList = document.getElementById('call-list');
-    callList.addEventListener(
+    callListEl.addEventListener(
       'scroll',
-      () => (shouldAutoScroll = callList.scrollHeight - callList.scrollTop - callList.clientHeight < 40),
+      () => (shouldAutoScroll = callListEl.scrollHeight - callListEl.scrollTop - callListEl.clientHeight < 40),
     );
 
     document.addEventListener('click', (event) => {
@@ -914,19 +976,67 @@ export class RemoteSpyPanel {
       }
     });
 
+    const appendCalls = (entries) => {
+      let evicted = false;
+      const lowerQuery = state.searchQuery.toLowerCase();
+      const htmlParts = [];
+      let addedMatches = 0;
+
+      for (const entry of entries) {
+        if (state.calls.length >= 1000) {
+          state.calls.push(entry);
+          state.calls.shift();
+          state.selectedIndex = Math.max(-1, state.selectedIndex - 1);
+          evicted = true;
+        } else {
+          const index = state.calls.length;
+          state.calls.push(entry);
+          if (evicted === false && matchesSearch(entry, lowerQuery)) {
+            htmlParts.push(renderCallRowHtml(entry, index));
+            addedMatches++;
+          }
+        }
+      }
+
+      if (evicted) renderCallList();
+      else if (addedMatches > 0) {
+        shownCountValue += addedMatches;
+        shownCountEl.textContent = shownCountValue + ' / ' + state.calls.length;
+        emptyStateEl.style.display = 'none';
+        callListEl.insertAdjacentHTML('beforeend', htmlParts.join(''));
+      } else shownCountEl.textContent = shownCountValue + ' / ' + state.calls.length;
+
+      if (evicted) renderCodeView();
+      updateStatusBar();
+      if (shouldAutoScroll) requestAnimationFrame(() => (callListEl.scrollTop = callListEl.scrollHeight));
+    };
+
     window.addEventListener('message', (event) => {
       const message = event.data;
 
-      if (message.type === 'addCall') {
-        state.calls.push(message.call);
-        if (state.calls.length > 1000) {
-          state.calls.shift();
-          state.selectedIndex = Math.max(-1, state.selectedIndex - 1);
+      if (message.type === 'addCall') return appendCalls([message.call]);
+      if (message.type === 'addCalls') return appendCalls(message.calls);
+      if (message.type === 'updateCall') {
+        const updated = message.call;
+        let idx = updated.index;
+        if (
+          typeof idx !== 'number' ||
+          idx < 0 ||
+          idx >= state.calls.length ||
+          (updated.id !== undefined && state.calls[idx]?.id !== updated.id)
+        ) {
+          idx = -1;
+          if (updated.id !== undefined)
+            for (let i = state.calls.length - 1; i >= 0; i--)
+              if (state.calls[i]?.id === updated.id) {
+                idx = i;
+                break;
+              }
         }
-        renderCallList();
-        renderCodeView();
-        updateStatusBar();
-        if (shouldAutoScroll) requestAnimationFrame(() => (callList.scrollTop = callList.scrollHeight));
+        if (idx >= 0) {
+          state.calls[idx] = updated;
+          if (state.selectedIndex === idx) renderCodeView();
+        }
         return;
       }
 

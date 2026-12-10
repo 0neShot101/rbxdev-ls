@@ -64,13 +64,18 @@ export const isCallBlocked = (call: RemoteSpyCallEntry, blockList: ReadonlyArray
  * @param call - The call to record.
  */
 export const addCall = (state: RemoteSpyState, call: RemoteSpyCallEntry): void => {
-  const index = call.id === undefined ? -1 : state.calls.findIndex(entry => entry.id === call.id);
+  let index = -1;
+  if (call.id !== undefined)
+    for (let i = state.calls.length - 1; i >= 0; i--)
+      if (state.calls[i]?.id === call.id) {
+        index = i;
+        break;
+      }
 
   if (index >= 0) {
     state.calls[index] = call;
     return;
   }
-
   if (call.returnStatus === 'returned' || call.returnStatus === 'unavailable') return;
 
   state.calls.push(call);

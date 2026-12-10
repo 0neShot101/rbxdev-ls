@@ -137,9 +137,10 @@ export interface WebviewStateSnapshot {
 
 /** Messages sent from the extension host to the WebView. */
 export interface ToWebviewMessage {
-  readonly type: 'addCall' | 'clear' | 'updateState' | 'selectResult';
+  readonly type: 'addCall' | 'addCalls' | 'updateCall' | 'clear' | 'updateState' | 'selectResult';
   readonly controlSettled?: boolean;
   readonly call?: RemoteSpyCallEntry & { readonly index: number };
+  readonly calls?: ReadonlyArray<RemoteSpyCallEntry & { readonly index: number }>;
   readonly state?: WebviewStateSnapshot;
   readonly success?: boolean;
 }
